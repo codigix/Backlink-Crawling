@@ -265,7 +265,7 @@ def claim(conn, owner: str, n: int) -> list[dict]:
     """Atomically lease up to n eligible rows (pending, due retries, expired leases). lease_gen is the fencing token of the later write."""
     return [dict(r) for r in conn.execute(
         "WITH c AS (SELECT url_id FROM page_dates WHERE (date_status IN ('pending','retryable') AND (date_next_retry_at IS NULL OR date_next_retry_at<=now()))"
-        " OR (date_status='processing' AND lease_expires<now()) ORDER BY url_id LIMIT ? FOR UPDATE SKIP LOCKED)"
+        " OR (date_status='processing' AND lease_expires<now()) ORDER BY (url_id * 2654435761) % 4294967296 LIMIT ? FOR UPDATE SKIP LOCKED)"
         " UPDATE page_dates p SET date_status='processing', lease_owner=?, lease_expires=now()+(? * interval '1 second'), lease_gen=p.lease_gen+1"
         " FROM c, discovered_urls d WHERE p.url_id=c.url_id AND d.id=p.url_id RETURNING p.url_id, p.lease_gen, p.date_attempts, d.url", (n, owner, LEASE_SECONDS))]
 
@@ -490,6 +490,7 @@ def attach(items: list[dict], key: str = "source_url") -> None:
 async def _main() -> None:
     """Standalone worker process (own GIL, so it cannot slow the crawler's event loop): python page_dates.py. Needs PAGE_DATES_ENABLED=1 and a migrated database."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per request buries the real messages
     e = Enricher()
     while True:
         try:

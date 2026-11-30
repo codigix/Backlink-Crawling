@@ -555,3 +555,11 @@ def test_cycle_queues_on_an_empty_table_but_not_again_right_after_a_restart(db):
     assert len(q("SELECT 1 FROM page_dates")) == 1
     with core.connect() as c:
         assert pd.seed(c) == 1  # the periodic queueing (SEED_EVERY) does pick the new link up
+
+
+def test_claim_is_scattered_not_in_id_order(db):
+    """Contiguous ids belong to one website; claiming them together would leave the per-website limit as the bottleneck."""
+    ids = queue(200)
+    with core.connect() as c:
+        got = sorted(r["url_id"] for r in pd.claim(c, "w", 20))
+    assert got != sorted(ids)[:20] and len(got) == 20 and max(got) - min(got) > 60
