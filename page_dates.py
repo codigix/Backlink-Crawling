@@ -291,7 +291,7 @@ class Enricher:
         self.cool: dict = {}  # registrable domain -> monotonic time before which it answered 429
         self.cpu = asyncio.Semaphore(CPU_SLOTS)
         self.wlock = asyncio.Lock()
-        self.last_seed = 0.0
+        self.last_seed = None  # None = decide on the first cycle
         self.stats = {"fetched": 0, "found": 0, "unknown": 0, "retryable": 0, "skipped": 0, "http": 0, "cpu_s": 0.0}
 
     def _client(self) -> httpx.AsyncClient:
@@ -442,6 +442,11 @@ class Enricher:
         """One worker round; True = there was work (the supervisor comes back quickly)."""
         if await asyncio.to_thread(pool_busy):
             return False
+        if self.last_seed is None:  # first round of this process: queue everything only if nothing was ever queued; else the next queueing is SEED_EVERY away
+            def empty():
+                with _db() as c:
+                    return c.execute("SELECT 1 FROM page_dates LIMIT 1").fetchone() is None
+            self.last_seed = -SEED_EVERY - 1 if await asyncio.to_thread(empty) else time.monotonic()
         if time.monotonic() - self.last_seed > SEED_EVERY:
             def s():
                 with _db() as c:

@@ -539,3 +539,19 @@ def test_worker_role_can_write_only_page_dates(db, monkeypatch):
         finally:
             admin.execute(f"DROP OWNED BY {role}")
             admin.execute(f"DROP ROLE {role}")
+
+
+def test_cycle_queues_on_an_empty_table_but_not_again_right_after_a_restart(db):
+    """A restart must go straight to the pending pages: the (heavy) queueing runs on an empty table, else only every SEED_EVERY seconds."""
+    SITES["ok.localhost"] = {"/a": html(ld("2024-05-06")), "/b": html(ld("2024-05-07"))}
+    link(db("ok", "/a"), "acme.com")
+    add_url(db("ok", "/a"))
+    business("acme.com")
+    run()  # empty page_dates: queues /a and processes it
+    assert [r["date_status"] for r in q("SELECT date_status FROM page_dates")] == ["found"]
+    link(db("ok", "/b"), "acme.com")
+    add_url(db("ok", "/b"))
+    run()  # a "restarted" worker with a non-empty table: does not run the queueing again
+    assert len(q("SELECT 1 FROM page_dates")) == 1
+    with core.connect() as c:
+        assert pd.seed(c) == 1  # the periodic queueing (SEED_EVERY) does pick the new link up
