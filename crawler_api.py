@@ -16,6 +16,7 @@ import crawler_core as core
 import api_timing
 import engine_stats
 import openpagescore
+import page_dates
 from api_timing import connect
 from read_cache import graph_cache
 
@@ -87,7 +88,9 @@ def discovered_urls(domain: str | None = None, is_external: bool | None = None, 
         total = None if where else _snapshot_total(c, "discovered_urls")
         if total is None:
             total = c.execute("SELECT COUNT(*) n FROM discovered_urls" + clause, args).fetchone()["n"]
-        return {"total": total, "items": _page(c, f"SELECT {_URL_COLS} FROM discovered_urls" + page_clause + " ORDER BY id", args + kargs, limit, 0)}
+        items = _page(c, f"SELECT {_URL_COLS} FROM discovered_urls" + page_clause + " ORDER BY id", args + kargs, limit, 0)
+    page_dates.attach(items, "url")
+    return {"total": total, "items": items}
 
 
 @router.get("/crawler/discovered-domains")
@@ -120,7 +123,9 @@ def outgoing_links(source_url: str | None = None, destination_domain: str | None
         total = _snapshot_total(c, "outgoing_links") if where == ["is_active=1"] else None  # exactly the statistics' "active links" count
         if total is None:
             total = c.execute("SELECT COUNT(*) n FROM outgoing_links" + clause, args).fetchone()["n"]
-        return {"total": total, "items": _page(c, f"SELECT {_OUT_COLS}{_OUT_DETAIL_COLS if include_details else ''} FROM outgoing_links" + page_clause + " ORDER BY id", args + kargs, limit, offset)}
+        items = _page(c, f"SELECT {_OUT_COLS}{_OUT_DETAIL_COLS if include_details else ''} FROM outgoing_links" + page_clause + " ORDER BY id", args + kargs, limit, offset)
+    page_dates.attach(items)
+    return {"total": total, "items": items}
 
 
 def _clean(domain: str) -> str:
@@ -247,13 +252,15 @@ def all_backlinks(target_type: str | None = Query(None, pattern="^(own_business|
         per = per_target(c)  # live, like the page (the read cache covers only the per-target summary, referring-domain and anchor reads)
         rows = c.execute(page_sql, page_args).fetchall()
     more, rows = len(rows) > limit, rows[:limit]
-    return {"total_backlinks": sum(r["backlinks"] for r in per), "limit": limit, "offset": offset, "has_more": more,
+    resp = {"total_backlinks": sum(r["backlinks"] for r in per), "limit": limit, "offset": offset, "has_more": more,
             "next_offset": offset + limit if more else None,
             "next_cursor": f"{rows[-1]['target_type']}:{rows[-1]['destination_domain']}:{rows[-1]['id']}" if more else None,
             "targets": per,
             "backlinks": [{"target_domain": r["destination_domain"], "target_type": r["target_type"], "source_url": r["source_url"], "destination_url": r["destination_url"],
                            "anchor_text": r["anchor_text"], "rel": r["rel_attributes"], "source_domain": r["source_domain"], "link_status": link_status(r),
                            "first_seen": r["first_seen"], "last_verified": r["last_seen"], "is_active": bool(r["is_active"])} for r in rows]}
+    page_dates.attach(resp["backlinks"])
+    return resp
 
 
 @router.get("/backlinks/{target_domain}")
@@ -275,7 +282,7 @@ def backlinks(target_domain: str, include_removed: bool = False, limit: Limit = 
                 "status": state, "job_id": job and job["id"], "backlinks": [],
                 "message": "Not onboarded: POST /discovery/onboard to start discovery." if not job else
                 f"No backlink found yet ({job['pages_crawled']} page(s) crawled" + (f"; last error: {job['last_error']}" if job["last_error"] else "") + ")."}
-    return {
+    resp = {
         "domain": target, "target_domain": target, "status": "ok", "discovery_status": state, "total_backlinks": total, "verified_backlinks": active,
         "referring_domains": refs, "total_referring_domains": refs, "limit": limit, "offset": offset, "has_more": more,
         "next_offset": offset + limit if more and after_id is None else None,
@@ -287,6 +294,8 @@ def backlinks(target_domain: str, include_removed: bool = False, limit: Limit = 
             "first_seen": r["first_seen"], "last_verified": r["last_seen"], "is_active": bool(r["is_active"]),
         } for r in rows],
     }
+    page_dates.attach(resp["backlinks"])
+    return resp
 
 
 def _group_cursor(cursor: str | None, offset: int) -> tuple[int, int] | None:

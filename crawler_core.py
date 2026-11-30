@@ -658,8 +658,25 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (15, "businesses.rediscovery_days: optional per-target override of DDGS_REDISCOVERY_DAYS", [
         "ALTER TABLE businesses ADD COLUMN IF NOT EXISTS rediscovery_days REAL",  # NULL = the global default; set for no target by this migration
     ]),
+    # 16 is applied in production but its definition is not in this tree (unreconciled); 17 only adds a table, it touches no existing one.
+    (17, "page_dates: source page publication date per discovered URL (separate table, written only by page_dates.py)", [
+        "CREATE TABLE IF NOT EXISTS page_dates ("  # url_id = discovered_urls.id; no FK on purpose: no lock on the hot parent, no cascade into it
+        " url_id BIGINT PRIMARY KEY, published_at DATE, published_source TEXT, published_confidence TEXT,"
+        " date_status TEXT NOT NULL DEFAULT 'pending' CHECK (date_status IN ('pending','processing','found','unknown','retryable','skipped')),"
+        " date_checked_at TIMESTAMPTZ, date_attempts SMALLINT NOT NULL DEFAULT 0, date_next_retry_at TIMESTAMPTZ, date_error TEXT,"
+        " lease_owner TEXT, lease_expires TIMESTAMPTZ, lease_gen INTEGER NOT NULL DEFAULT 0, created_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+        "CREATE INDEX IF NOT EXISTS idx_page_dates_work ON page_dates(url_id) WHERE date_status IN ('pending','retryable','processing')",
+    ]),
 ]
 SCHEMA_VERSION = MIGRATIONS[-1][0]
+
+
+def refuse_tunnel_writes(what: str) -> None:
+    """The dev .env may point DATABASE_URL at the SSH tunnel to production (:5433). Anything that WRITES schema or work state through it must be an explicit
+    decision: set ALLOW_TUNNEL_WRITES=1 for that one process. Read paths (the API's SELECTs) are unaffected."""
+    if ":5433" in DATABASE_URL and os.environ.get("ALLOW_TUNNEL_WRITES") != "1":
+        raise RuntimeError(f"refusing to {what}: DATABASE_URL is the production SSH tunnel (:5433). Point it at a local database, "
+                           "or set ALLOW_TUNNEL_WRITES=1 for this one process if you really mean it.")
 
 
 def migrate(conn, recover: bool = True) -> None:
@@ -672,6 +689,7 @@ def migrate(conn, recover: bool = True) -> None:
         if conn.execute("SELECT 1 FROM schema_migrations WHERE version=?", (version,)).fetchone():
             conn.commit()
             continue
+        refuse_tunnel_writes(f"apply migration v{version}")
         try:
             for stmt in statements:
                 conn.execute(stmt)
@@ -682,6 +700,7 @@ def migrate(conn, recover: bool = True) -> None:
             raise
     conn.execute("SELECT pg_advisory_xact_lock(724001)")
     if recover:  # only the process that runs crawls may do this; the API must not reset a separate worker's in-flight work
+        refuse_tunnel_writes("reset in-flight crawl state")
         conn.execute("UPDATE discovered_urls SET crawl_status='pending', lease_owner=NULL, lease_expires=NULL WHERE crawl_status='crawling'")
         # interrupted recrawls go back to the schedule, never to 'pending' (they were crawled before) or 'completed' blindly
         conn.execute("UPDATE discovered_urls SET lease_owner=NULL, lease_expires=NULL, crawl_status=CASE WHEN last_successful_crawl IS NOT NULL"

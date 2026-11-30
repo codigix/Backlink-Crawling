@@ -1,0 +1,25 @@
+# /etc/systemd/system/page-dates-worker.service  -- verify paths with: systemctl cat crawler-engine
+[Unit]
+Description=Backlink publication date worker (writes only page_dates)
+After=postgresql.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/Backlink-Crawling
+# DATABASE_URL, CRAWLER_CONTACT_URL ... come from the same file the other services use; the two lines below override only what this worker needs.
+EnvironmentFile=/opt/Backlink-Crawling/.env
+Environment=PAGE_DATES_ENABLED=1
+EnvironmentFile=/etc/page-dates-worker.env
+ExecStart=/opt/Backlink-Crawling/.venv/bin/python page_dates.py
+Restart=on-failure
+RestartSec=30
+Nice=10
+CPUQuota=60%
+MemoryMax=600M
+LimitNOFILE=65536
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
