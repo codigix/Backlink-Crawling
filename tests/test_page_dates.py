@@ -563,3 +563,10 @@ def test_claim_is_scattered_not_in_id_order(db):
     with core.connect() as c:
         got = sorted(r["url_id"] for r in pd.claim(c, "w", 20))
     assert got != sorted(ids)[:20] and len(got) == 20 and max(got) - min(got) > 60
+
+
+@pytest.mark.parametrize("path", ["/tag/kitchens/", "/category/modular/", "/author/joe/", "/blog/page/2/", "/archive/2024/"])
+def test_archive_pages_get_no_date_even_with_a_published_time_element(path):
+    page = '<html><body><time class="entry-date published" datetime="2024-05-06T01:00:00">May 6</time></body></html>'
+    assert pd.extract(page, "https://x.example" + path) == (None, None, None)
+    assert pd.extract(page, "https://x.example/blog/my-post/")[0] == D  # the same markup on a real post is a date

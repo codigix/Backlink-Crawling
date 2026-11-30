@@ -163,7 +163,8 @@ def visible_unmodified(html: str, d: date) -> bool:
 
 
 _URL_YM = re.compile(r"/(\d{4})/(\d{1,2})/")
-_LISTING = re.compile(r"^/?$|/(?:author|category|tag|tags|categories|archive|archives|search|feed)/|/page/\d+", re.I)  # homepage / archive: its dates belong to other pages
+_ARCHIVE = re.compile(r"/(?:author|category|tag|tags|categories|archive|archives|search|feed)/|/page/\d+", re.I)  # listing pages: any date on them belongs to a post they list
+_LISTING = re.compile(r"^/?$|" + _ARCHIVE.pattern, re.I)  # plus the homepage, for the weak htmldate fallback only
 
 
 def _tag_dates(html: str) -> set[date]:
@@ -192,6 +193,8 @@ def level2(html: str, url: str | None, extensive: bool = False) -> date | None:
 
 def extract(html: str, url: str | None = None, extensive: bool = False) -> tuple[date | None, str | None, str | None]:
     """(published, source, confidence); (None, None, None) when no reliable date exists. Never invents one."""
+    if _ARCHIVE.search(urlsplit(url or "").path):
+        return None, None, None  # a tag / category / author / paged archive has no publication date of its own
     r = level1(html)
     if r:
         return r[1], r[0], r[2]
