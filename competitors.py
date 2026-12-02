@@ -122,7 +122,11 @@ def is_competitor(conn, domain: str) -> bool:
 
 _ACTIVE = "l.link_type='html' AND l.is_active=1"  # the one definition of an eligible link: html, active; "not from the target's own domain" is added per query
 # source_domain<>destination_domain is source_domain<>comps.c (the join makes them equal) written so a partial index on exactly that predicate is provable
-_COMP_LINK = f"FROM outgoing_links l JOIN unnest(?::text[]) AS comps(c) ON l.destination_domain=comps.c WHERE {_ACTIVE} AND l.source_domain<>l.destination_domain"
+# LATERAL + OFFSET 0 pins one index probe per competitor (idx_outgoing_dest_active). As a plain join the planner prices ~15k rows per competitor from the
+# table-wide average, flips to a Parallel Seq Scan of the whole 64M-row table at ~100 competitors (measured: 30 s, 2.9M blocks read vs 0.36 s at 59) although the
+# competitors have only a few thousand links in total.
+_COMP_LINK = (f"FROM unnest(?::text[]) AS comps(c) CROSS JOIN LATERAL (SELECT * FROM outgoing_links l WHERE l.destination_domain=comps.c AND "
+              f"{_ACTIVE} AND l.source_domain<>l.destination_domain OFFSET 0) l")
 # Sites the competitor built or owns are not opportunities (nobody can place a backlink there for us). They show up as: (1) a source domain linking the
 # same competitor from SITEWIDE_MIN+ pages (footer/credit link, client site, PBN); (2) the SAME link (destination + anchor) repeated on TEMPLATE_MIN+ pages
 # of one domain = a theme footer "Design by ..."; (3) a link on the source site's homepage (footer credit of a one-page client site).

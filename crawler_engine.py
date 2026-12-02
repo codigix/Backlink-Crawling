@@ -42,8 +42,7 @@ vlog = logging.getLogger("crawler.verification")
 xlog = logging.getLogger("crawler.extraction")
 
 # Hosts with millions of pages that block crawlers: store their URLs but never crawl inside them.
-NO_CRAWL_DOMAINS = {"linkedin.com", "facebook.com", "instagram.com", "x.com", "twitter.com", "youtube.com",
-                    "pinterest.com", "tiktok.com", "reddit.com", "quora.com", "medium.com", "google.com"}
+NO_CRAWL_DOMAINS = {"instagram.com", "x.com", "twitter.com", "youtube.com", "pinterest.com", "tiktok.com", "quora.com", "google.com"}
 
 
 @dataclass

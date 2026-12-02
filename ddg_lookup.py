@@ -54,7 +54,16 @@ def queries(domain: str, name: str | None = None) -> list[str]:
     q = [f'"{domain}" -site:{domain}', f'"www.{domain}" -site:{domain}', f'"https://{domain}" -site:{domain}']
     if name and name.strip().lower() != domain:
         q += [f'"{name.strip()}" -site:{domain}', f'"{name.strip()}" "{domain}" -site:{domain}']
+    # Opt-in platform queries (appended, so the indexes above never move): PLATFORM_SITES=medium.com,linkedin.com for PLATFORM_TARGETS=codigix.co
+    if domain in _env_list("PLATFORM_TARGETS"):
+        q += [f'site:{s} "{domain}"' for s in _env_list("PLATFORM_SITES")]
+        if name and name.strip().lower() != domain:
+            q += [f'site:{s} "{name.strip()}"' for s in _env_list("PLATFORM_SITES")]
     return q
+
+
+def _env_list(key: str) -> list[str]:
+    return [x.strip().lower() for x in os.environ.get(key, "").split(",") if x.strip()]
 
 
 def qhash(query: str) -> str:
