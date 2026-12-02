@@ -54,11 +54,12 @@ def queries(domain: str, name: str | None = None) -> list[str]:
     q = [f'"{domain}" -site:{domain}', f'"www.{domain}" -site:{domain}', f'"https://{domain}" -site:{domain}']
     if name and name.strip().lower() != domain:
         q += [f'"{name.strip()}" -site:{domain}', f'"{name.strip()}" "{domain}" -site:{domain}']
-    # Opt-in platform queries (appended, so the indexes above never move): PLATFORM_SITES=medium.com,linkedin.com for PLATFORM_TARGETS=codigix.co
+    # Opt-in platform queries, FIRST: search_urls stops at its result target, so appended ones would never run. Off unless the env vars are set.
     if domain in _env_list("PLATFORM_TARGETS"):
-        q += [f'site:{s} "{domain}"' for s in _env_list("PLATFORM_SITES")]
+        p = [f'site:{s} "{domain}"' for s in _env_list("PLATFORM_SITES")]
         if name and name.strip().lower() != domain:
-            q += [f'site:{s} "{name.strip()}"' for s in _env_list("PLATFORM_SITES")]
+            p += [f'site:{s} "{name.strip()}"' for s in _env_list("PLATFORM_SITES")]
+        q = p + q
     return q
 
 
