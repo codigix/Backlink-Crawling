@@ -56,10 +56,7 @@ def queries(domain: str, name: str | None = None) -> list[str]:
         q += [f'"{name.strip()}" -site:{domain}', f'"{name.strip()}" "{domain}" -site:{domain}']
     # Opt-in platform queries, FIRST: search_urls stops at its result target, so appended ones would never run. Off unless the env vars are set.
     if domain in _env_list("PLATFORM_TARGETS"):
-        p = [f'site:{s} "{domain}"' for s in _env_list("PLATFORM_SITES")]
-        if name and name.strip().lower() != domain:
-            p += [f'site:{s} "{name.strip()}"' for s in _env_list("PLATFORM_SITES")]
-        q = p + q
+        q = [f'site:{s} {domain}' for s in _env_list("PLATFORM_SITES")] + q  # unquoted: bing answers site:x "domain" with junk or nothing
     return q
 
 
