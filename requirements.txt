@@ -1,0 +1,20 @@
+fastapi>=0.115
+uvicorn>=0.30
+SQLAlchemy[asyncio]>=2.0.30,<2.2
+asyncpg>=0.29
+alembic>=1.13
+pydantic>=2.7
+pydantic-settings>=2.3
+httpx>=0.27
+tldextract>=5.1
+pytest>=8
+pytest-asyncio>=0.24
+anthropic>=0.40
+beautifulsoup4>=4.12
+lxml>=5
+python-dateutil>=2.9
+htmldate>=1.9
+crawlee[beautifulsoup]==1.11.5  # pinned: 1.11.5 tested (full suite + Playwright); 1.11.1 was the previous baseline
+playwright==1.64.1  # optional: only for CRAWLEE_PLAYWRIGHT_ENABLED (tested with crawlee 1.11.5)
+psutil>=5.9  # tests only: browser-process leak check
+keenable>=0.3  # optional: the app uses its own thin httpx client; the SDK is only a reference
