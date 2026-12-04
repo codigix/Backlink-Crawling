@@ -1,6 +1,7 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Response
+from sqlalchemy import text
 
 from app.api.deps import Page, PageSize, Session, get_session_factory, get_settings
 from app.core.config import Settings
@@ -59,3 +60,14 @@ async def pause(target_domain: str, sf=Depends(get_session_factory)):
 @router.post("/{target_domain:path}/resume", response_model=ControlResponse, summary="Resume a paused/exhausted/errored discovery loop.")
 async def resume(target_domain: str, sf=Depends(get_session_factory)):
     return await pipeline_service.resume(sf, target_domain)
+
+
+@router.get("/crawling-now")
+async def crawling_now(session: Session) -> list[dict]:
+    """Businesses with crawl work in flight right now (leased/running), busiest first."""
+    rows = (await session.execute(text("""
+        SELECT b.normalized_domain, count(*) FILTER (WHERE q.status = 'running'), count(*) FILTER (WHERE q.status = 'leased')
+        FROM crawl_queue q JOIN businesses b ON b.id = q.business_id
+        WHERE q.status IN ('leased','running') AND q.lease_expires_at > now()
+        GROUP BY b.normalized_domain ORDER BY 2 DESC, 3 DESC"""))).all()
+    return [{"business": d, "running": r, "leased": l} for d, r, l in rows]
