@@ -25,9 +25,9 @@ async def main(a):
         pg = os.environ.get("PGDB", "bf_load")
         while time.time() < stop:
             try:
-                n = subprocess.run(["psql", "-U", "postgres", "-h", "localhost", "-d", "postgres", "-tAc",
+                n = subprocess.run(["psql", "-U", "postgres", "-h", os.environ.get("LOAD_PG_HOST", "localhost"), "-p", os.environ.get("LOAD_PG_PORT", "5432"), "-d", "postgres", "-tAc",
                     f"select count(*) filter (where state='active'), count(*) from pg_stat_activity where datname='{pg}'"],
-                    capture_output=True, text=True, env={**os.environ, "PGPASSWORD": "postgres"}).stdout.strip()
+                    capture_output=True, text=True, env={**os.environ, "PGPASSWORD": os.environ.get("LOAD_PG_PW", "postgres")}).stdout.strip()
             except Exception: n = "?|?"
             samples.append({"cpu": psutil.cpu_percent(), "mem": psutil.virtual_memory().percent, "pg_active_total": n})
             await asyncio.sleep(2)

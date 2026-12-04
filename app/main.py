@@ -3,10 +3,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.api.routes import backlinks, businesses, competitors, discovery, pipeline, referring_domains, scheduler_admin, seeds
+from app.api.routes import admin_metrics, backlinks, businesses, competitors, discovery, pipeline, referring_domains, scheduler_admin, seeds
 from app.core.config import Settings, get_settings
 from app.core.database import make_api_engine, make_session_factory
 from app.core.logging import setup_logging
+from app.core.metrics import Metrics, MetricsMiddleware, install_sql_timer
 from app.integrations.apibacklinks import APIBacklinksProvider
 from app.integrations.base import BacklinkProvider
 from app.integrations.openpagescore import OpenPageScoreProvider
@@ -31,6 +32,8 @@ def create_app(settings: Settings | None = None, providers: list[BacklinkProvide
         if session_factory is None:
             # own bounded pool + statement_timeout: a runaway read query is cancelled by PostgreSQL instead of holding a connection
             engine = make_api_engine(settings)
+            install_sql_timer(engine)
+            app.state.engine = engine
             app.state.session_factory = make_session_factory(engine)
         yield
         if engine:
@@ -40,6 +43,8 @@ def create_app(settings: Settings | None = None, providers: list[BacklinkProvide
                   description="Database-first backlink intelligence. GET routes read PostgreSQL only; "
                               "POST /discovery/onboard is the only route that may call external providers.")
     app.state.settings = settings
+    app.state.metrics = Metrics()
+    app.add_middleware(MetricsMiddleware, metrics=app.state.metrics)
     if settings.gzip_level:
         from starlette.middleware.gzip import GZipMiddleware
         app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=settings.gzip_level)
@@ -60,7 +65,7 @@ def create_app(settings: Settings | None = None, providers: list[BacklinkProvide
         return JSONResponse(status_code=404, content={"detail": str(e)})
 
     # Order matters: suffix routes must be registered before the greedy /{target_domain:path} list route.
-    for r in (discovery, pipeline, seeds, scheduler_admin):
+    for r in (discovery, pipeline, seeds, scheduler_admin, admin_metrics):
         app.include_router(r.router)
     app.include_router(competitors.biz)  # before `businesses`: its /{target_domain:path} routes would swallow /businesses/x/competitors/y
     app.include_router(competitors.comp)

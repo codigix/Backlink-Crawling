@@ -25,7 +25,9 @@ async def get_session(request: Request, response: Response) -> AsyncIterator[Asy
     async with request.app.state.session_factory() as session:
         t = time.perf_counter()
         await session.connection()  # check a connection out now so the pool wait is measured (every route uses the DB anyway)
-        response.headers["Server-Timing"] = f"pool;dur={(time.perf_counter() - t) * 1000:.2f}"
+        ms = (time.perf_counter() - t) * 1000
+        request.app.state.metrics.pool_wait.append(ms)
+        response.headers["Server-Timing"] = f"pool;dur={ms:.2f}"
         yield session
 
 
