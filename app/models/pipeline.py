@@ -133,6 +133,7 @@ class CrawlQueue(Base):
     batch_id: Mapped[int | None] = mapped_column(ForeignKey("discovery_batches.id", ondelete="SET NULL"))
     lease_owner: Mapped[str | None] = mapped_column(String(64))
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_gen: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")  # fencing token, +1 per lease
     next_crawl_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_crawled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_http_status: Mapped[int | None] = mapped_column(Integer)

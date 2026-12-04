@@ -13,7 +13,7 @@ from app.integrations.keenable import KeenableClient
 from app.integrations.llm import LLMClient
 from app.models import Business, BusinessProfile, BusinessSearchQuery, PipelineRun
 from app.repositories import crawl_queue_repository as queue
-from app.services import coordinator, profile_service, query_service
+from app.services import coordinator, profile_service, query_service, scheduler
 from app.services.crawl_service import make_item
 from app.services.site_extractor import SiteUnreachable, extract_site
 from app.services.sync_service import utcnow
@@ -38,10 +38,12 @@ async def claim_job(sf: async_sessionmaker, worker_id: str, settings: Settings, 
     """Atomic claim (SKIP LOCKED). A 'running' job whose lease expired (worker died) is claimable again."""
     now = now or utcnow()
     async with sf() as s, s.begin():
-        sub = (select(PipelineRun.id).where(
+        sub = select(PipelineRun.id).where(
             ((PipelineRun.status == "queued") & (PipelineRun.run_after <= now)) |
             ((PipelineRun.status == "running") & (PipelineRun.lease_expires_at < now)))
-            .order_by(PipelineRun.run_after, PipelineRun.id).limit(1).with_for_update(skip_locked=True))
+        if settings.scheduler_enabled:  # central scheduler: only businesses holding a turn start profile work
+            sub = sub.where(text(scheduler.gate_sql("pipeline_runs.business_id")))
+        sub = sub.order_by(PipelineRun.run_after, PipelineRun.id).limit(1).with_for_update(skip_locked=True)
         return (await s.execute(update(PipelineRun).where(PipelineRun.id.in_(sub)).values(
             status="running", lease_owner=worker_id, lease_expires_at=now + timedelta(seconds=settings.job_lease_seconds),
             started_at=now, attempts=PipelineRun.attempts + 1).returning(PipelineRun))).scalar_one_or_none()

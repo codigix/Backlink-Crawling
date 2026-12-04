@@ -142,7 +142,7 @@ class BatchRunner:
         # Per-batch counters, one meaning each: jobs = pages + requeued_js + failed + deferred + interrupted + released.
         # Crawlee's own statistics (engine_*) cover only the requests handed to that one crawler run, never the whole batch.
         self.stats = {"jobs": 0, "pages": 0, "backlinks": 0, "new_backlinks": 0, "new_urls": 0, "failed": 0, "blocked": 0,
-                      "requeued_js": 0, "skipped_path_rule": 0, "deferred": 0, "interrupted": 0, "released": 0}
+                      "requeued_js": 0, "skipped_path_rule": 0, "deferred": 0, "interrupted": 0, "released": 0, "stale": 0}
 
     @property
     def interrupted(self) -> bool:
@@ -151,9 +151,12 @@ class BatchRunner:
     # ----- outcomes -----
     async def _failure(self, job: svc.Job, outcome: str, status: int | None, error: str, audit: dict | None = None,
                        retry_after: float | None = None) -> None:
-        await svc.store_failure(self.sf, self.settings, job, requested_url=job.url, outcome=outcome, status=status, error=error,
-                                worker_id=self.worker_id, now=utcnow(), audit=audit, retry_after=retry_after)
+        final = await svc.store_failure(self.sf, self.settings, job, requested_url=job.url, outcome=outcome, status=status, error=error,
+                                        worker_id=self.worker_id, now=utcnow(), audit=audit, retry_after=retry_after)
         self.done.add(job.id)
+        if final == "stale":  # our lease was recovered and re-granted meanwhile: the job is not ours any more
+            self.stats["stale"] += 1
+            return
         self.stats["failed"] += 1
         self.stats["blocked"] += outcome == "blocked"
 
@@ -168,15 +171,15 @@ class BatchRunner:
 
     async def _defer(self, job: svc.Job, until) -> None:
         async with self.sf() as s, s.begin():
-            await queue.defer(s, job.id, until)
+            ok = await queue.defer(s, job.id, until, self.worker_id, job.lease_gen)
         self.done.add(job.id)
-        self.stats["deferred"] += 1
+        self.stats["deferred" if ok else "stale"] += 1
 
     async def _interrupt(self, job: svc.Job) -> None:
-        await svc.record_interrupted(self.sf, job, worker_id=self.worker_id, now=utcnow(),
-                                     audit=self._fetch_audit(self.key_of[job.id], "", None, None))
+        ok = await svc.record_interrupted(self.sf, job, worker_id=self.worker_id, now=utcnow(),
+                                          audit=self._fetch_audit(self.key_of[job.id], "", None, None))
         self.done.add(job.id)
-        self.stats["interrupted"] += 1
+        self.stats["interrupted" if ok else "stale"] += 1
 
     async def _success(self, job: svc.Job, final_url: str, status: int, soup: BeautifulSoup, audit: dict | None = None,
                        html_for_dates: bool = True) -> None:
@@ -187,10 +190,13 @@ class BatchRunner:
             ex.published = extract_published(soup, now, str(soup), use_htmldate=True)
         if ex.needs_js and not job.render_js:  # static HTML is only an app shell
             if self.settings.crawlee_playwright_enabled and await self._js_budget_left(job):
-                await svc.record_attempt(self.sf, job, worker_id=self.worker_id, now=now, outcome="ok", status=status,
-                                         audit={**audit, "final_url": final_url, "page_state": "JS_RENDER_REQUIRED",
-                                                "failure_category": "js_required", "anchors_extracted": ex.anchors_total})
-                await self._requeue_for_js(job)
+                if await svc.record_attempt(self.sf, job, worker_id=self.worker_id, now=now, outcome="ok", status=status,
+                                            audit={**audit, "final_url": final_url, "page_state": "JS_RENDER_REQUIRED",
+                                                   "failure_category": "js_required", "anchors_extracted": ex.anchors_total}):
+                    await self._requeue_for_js(job)
+                else:
+                    self.done.add(job.id)
+                    self.stats["stale"] += 1
                 return
             audit["page_state"], audit["failure_category"] = "JS_RENDER_REQUIRED", "js_required"  # static result kept, reason recorded
         await throttle.record_success(self.sf, throttle.domain_key(job.url), now)
@@ -201,6 +207,9 @@ class BatchRunner:
         res = await svc.store_page(self.sf, self.settings, job, requested_url=job.url, ex=ex, status=status,
                                    worker_id=self.worker_id, now=now, audit=audit, others={b: o for b, o in others.items() if o.backlinks})
         self.done.add(job.id)
+        if res.get("stale"):
+            self.stats["stale"] += 1
+            return
         self.touched.add(job.business_id)
         self.touched.update(b for b, o in others.items() if o.backlinks)
         self.stats["pages"] += 1
@@ -258,14 +267,10 @@ class BatchRunner:
         return out
 
     async def _requeue_for_js(self, job: svc.Job) -> None:
-        from sqlalchemy import update
-
-        from app.models import CrawlQueue
         async with self.sf() as s, s.begin():
-            await s.execute(update(CrawlQueue).where(CrawlQueue.id == job.id).values(
-                render_js=True, status="pending", lease_owner=None, lease_expires_at=None, next_crawl_at=utcnow()))
+            ok = await queue.requeue_for_js(s, job.id, self.worker_id, job.lease_gen, utcnow())
         self.done.add(job.id)
-        self.stats["requeued_js"] += 1
+        self.stats["requeued_js" if ok else "stale"] += 1
 
     async def _gate(self, ctx) -> None:
         """Pre-navigation hook of BOTH renderers: robots crawl-delay, per-domain interval and 429 windows, shared by all
@@ -379,10 +384,10 @@ class BatchRunner:
         for j in jobs:  # rows already in the persistent queue (older than the rule, or added by hand) are checked before any fetch
             if r := is_excluded_url(j.url, self.settings.excluded_paths):
                 async with self.sf() as s, s.begin():  # no fetch, no attempt record, no page record: the queue row just becomes 'skipped'
-                    await queue.finish(s, j.id, outcome="skipped", http_status=None, error=r.reason, now=utcnow(),
-                                       retry_count=j.retry_count, settings=self.settings)
+                    final = await queue.finish(s, j.id, outcome="skipped", http_status=None, error=r.reason, now=utcnow(),
+                                               retry_count=j.retry_count, settings=self.settings, worker_id=self.worker_id, lease_gen=j.lease_gen)
                 self.done.add(j.id)
-                self.stats["skipped_path_rule"] += 1
+                self.stats["stale" if final == "stale" else "skipped_path_rule"] += 1
             else:
                 rest.append(j)
         if self.stats["skipped_path_rule"]:
@@ -409,12 +414,14 @@ class BatchRunner:
         for j in left:
             if self.interrupted and self.key_of[j.id] in self.t0:  # was in flight when the shutdown hit
                 await self._interrupt(j)
+        rem = [j for j in left if j.id not in self.done]
         async with self.sf() as s, s.begin():
-            await queue.release_unfinished(s, self.worker_id, [j.id for j in left if j.id not in self.done])
-        self.stats["released"] += sum(1 for j in left if j.id not in self.done)
+            released = await queue.release_unfinished(s, self.worker_id, [j.id for j in rem], {j.id: j.lease_gen for j in rem})
+        self.stats["released"] += released
+        self.stats["stale"] += len(rem) - released
         self.stats["shutdown"] = self.interrupted
         st = self.stats
-        st["reconciled"] = st["jobs"] == sum(st[k] for k in ("pages", "requeued_js", "failed", "deferred", "interrupted", "released"))
+        st["reconciled"] = st["jobs"] == sum(st[k] for k in ("pages", "requeued_js", "failed", "deferred", "interrupted", "released", "stale"))
         now = utcnow()
         for bid in self.touched:
             await svc.finalize_business(self.sf, self.settings, bid, now)
@@ -493,5 +500,5 @@ async def crawl_batch(sf, settings: Settings, worker_id: str, jobs: list[svc.Job
                 await svc.record_interrupted(sf, j, worker_id=worker_id, now=utcnow())
                 runner.done.add(j.id)
         async with sf() as s, s.begin():
-            await queue.release_unfinished(s, worker_id, [j.id for j in jobs if j.id not in runner.done])
+            await queue.release_unfinished(s, worker_id, [j.id for j in jobs if j.id not in runner.done], {j.id: j.lease_gen for j in jobs})
         raise

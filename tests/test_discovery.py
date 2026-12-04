@@ -480,9 +480,14 @@ async def test_descendants_inherit_the_batch_so_it_waits_for_them(sf):
     k = FakeKeenable([SearchHit("T", "https://a.org/p", "s")])
     await step(sf, k, n=2)
     bid = await scalar(sf, "select id from businesses")
-    job_row = await scalar(sf, "select id from crawl_queue")
-    job = svc.Job(id=job_row, business_id=bid, url="https://a.org/p", depth=0, provider="keenable", retry_count=0, render_js=False,
-                  target_domain="codigix.co", keywords=["seo"], batch_id=await scalar(sf, "select id from discovery_batches"))
+    async with sf() as s, s.begin():
+        row = (await s.execute(text(
+            "UPDATE crawl_queue SET status = 'leased', lease_owner = 'w', "
+            "lease_expires_at = clock_timestamp() + interval '15 minutes', lease_gen = lease_gen + 1 "
+            "RETURNING id, lease_gen"))).one()
+    job = svc.Job(id=row.id, business_id=bid, url="https://a.org/p", depth=0, provider="keenable", retry_count=0, render_js=False,
+                  target_domain="codigix.co", keywords=["seo"], batch_id=await scalar(sf, "select id from discovery_batches"),
+                  lease_gen=row.lease_gen)
     from app.crawler.extractor import extract_page
     from bs4 import BeautifulSoup
     html = '<html><body><a href="https://child.org/seo">seo child</a></body></html>'

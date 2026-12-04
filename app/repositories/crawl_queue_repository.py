@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, literal_column, select, text, update
+from sqlalchemy import false, func, literal_column, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +11,7 @@ from app.core.config import Settings
 from app.core.logging import log
 from app.models import CrawlQueue, DiscoveredPage, DiscoveredPageSource
 
+from app.services.scheduler import gate_sql
 from app.utils.url_filter import is_excluded_url
 
 logger = logging.getLogger(__name__)
@@ -167,7 +168,8 @@ async def lease(s: AsyncSession, worker_id: str, now: datetime, settings: Settin
               AND NOT EXISTS (SELECT 1 FROM domain_throttle t WHERE t.domain = q.referring_domain AND t.blocked_until > :now)  -- 429 back-off
             ORDER BY q.priority DESC, q.next_crawl_at, q.id
             LIMIT GREATEST(:cap - COALESCE(a.n, 0), 0)) c
-    """), {"now": now, "cap": settings.crawlee_max_leased_per_business})).all()
+        WHERE NOT CAST(:gate AS boolean) OR """ + gate_sql("c.business_id") + """  -- central scheduler: only businesses holding a turn
+    """), {"now": now, "cap": settings.crawlee_max_leased_per_business, "gate": settings.scheduler_enabled})).all()
     busy = {r[0] for r in (await s.execute(text(
         "SELECT DISTINCT referring_domain FROM crawl_queue WHERE status IN ('leased','running')"))).all()}
     # round-robin across businesses, then per-domain politeness cap
@@ -193,35 +195,121 @@ async def lease(s: AsyncSession, worker_id: str, now: datetime, settings: Settin
     sub = (select(CrawlQueue.id).where(CrawlQueue.id.in_(picked), CrawlQueue.status.in_(ELIGIBLE), CrawlQueue.next_crawl_at <= now)
            .with_for_update(skip_locked=True))
     stmt = (update(CrawlQueue).where(CrawlQueue.id.in_(sub))
-            .values(status="leased", lease_owner=worker_id, lease_expires_at=now + timedelta(seconds=settings.crawlee_lease_seconds))
+            .values(status="leased", lease_owner=worker_id, lease_expires_at=now + timedelta(seconds=settings.crawlee_lease_seconds),
+                    lease_gen=CrawlQueue.lease_gen + 1)  # new fencing token: every older lease on this row is now stale
             .returning(CrawlQueue))
     return list((await s.execute(stmt)).scalars().all())
 
 
-async def mark_running(s: AsyncSession, queue_id: int, worker_id: str, now: datetime, settings: Settings) -> None:
-    await s.execute(update(CrawlQueue).where(CrawlQueue.id == queue_id, CrawlQueue.lease_owner == worker_id)
+def _valid_token(worker_id: str | None, lease_gen: int | None) -> bool:
+    return bool(worker_id) and isinstance(lease_gen, int) and not isinstance(lease_gen, bool) and lease_gen > 0
+
+
+def _owned(worker_id: str | None, lease_gen: int | None) -> list:
+    """Extra WHERE for a fenced write: only the exact active lease that was granted (missing token fails closed)."""
+    if not _valid_token(worker_id, lease_gen):
+        return [false()]
+    return [
+        CrawlQueue.lease_owner == worker_id,
+        CrawlQueue.lease_gen == lease_gen,
+        CrawlQueue.status.in_(("leased", "running")),
+    ]
+
+
+async def hold(s: AsyncSession, queue_id: int, worker_id: str, lease_gen: int) -> bool:
+    """First statement of every result transaction: acquire the queue row lock first, then evaluate lease ownership,
+    active state, and expiry using the authoritative PostgreSQL clock after acquiring the lock. The lock lasts until
+    commit, so recovery / a new lease cannot slip in between this check and the dependent writes (False = stale)."""
+    if not _valid_token(worker_id, lease_gen):
+        return False
+    row = (await s.execute(
+        select(CrawlQueue.lease_owner, CrawlQueue.lease_gen, CrawlQueue.status, CrawlQueue.lease_expires_at)
+        .where(CrawlQueue.id == queue_id)
+        .with_for_update()
+    )).first()
+    if row is None:
+        return False
+    db_now = (await s.execute(select(func.clock_timestamp()))).scalar_one()
+    return (
+        row.lease_owner == worker_id
+        and row.lease_gen == lease_gen
+        and row.status in ("leased", "running")
+        and row.lease_expires_at is not None
+        and row.lease_expires_at > db_now
+    )
+
+
+async def mark_running(s: AsyncSession, queue_id: int, worker_id: str, now: datetime, settings: Settings,
+                       lease_gen: int) -> bool:
+    if not await hold(s, queue_id, worker_id, lease_gen):
+        return False
+    await s.execute(update(CrawlQueue).where(CrawlQueue.id == queue_id, *_owned(worker_id, lease_gen))
                     .values(status="running", lease_expires_at=now + timedelta(seconds=settings.crawlee_lease_seconds)))
+    return True
 
 
-async def release_unfinished(s: AsyncSession, worker_id: str, queue_ids: list[int]) -> None:
-    """Graceful shutdown: leased-but-unprocessed rows go straight back to the queue."""
-    if queue_ids:
-        await s.execute(update(CrawlQueue).where(CrawlQueue.id.in_(queue_ids), CrawlQueue.lease_owner == worker_id,
-                                                 CrawlQueue.status.in_(("leased", "running")))
-                        .values(status="pending", lease_owner=None, lease_expires_at=None))
+async def release_unfinished(s: AsyncSession, worker_id: str, queue_ids: list[int], lease_gen: dict[int, int]) -> int:
+    """Graceful shutdown: leased-but-unprocessed rows go straight back to the queue (only under the active, unexpired
+    lease_gen they were claimed with). Missing lease_gen fails closed."""
+    if not queue_ids or not worker_id or not lease_gen:
+        return 0
+    pairs = {qid: lease_gen.get(qid) for qid in queue_ids if _valid_token(worker_id, lease_gen.get(qid))}
+    if not pairs:
+        return 0
+    rows = (await s.execute(
+        select(CrawlQueue.id, CrawlQueue.lease_owner, CrawlQueue.lease_gen, CrawlQueue.status, CrawlQueue.lease_expires_at)
+        .where(CrawlQueue.id.in_(sorted(pairs)))
+        .order_by(CrawlQueue.id)
+        .with_for_update()
+    )).all()
+    if not rows:
+        return 0
+    db_now = (await s.execute(select(func.clock_timestamp()))).scalar_one()
+    owned_ids = [
+        r.id for r in rows
+        if r.lease_owner == worker_id
+        and r.lease_gen == pairs.get(r.id)
+        and r.status in ("leased", "running")
+        and r.lease_expires_at is not None
+        and r.lease_expires_at > db_now
+    ]
+    if not owned_ids:
+        return 0
+    res = await s.execute(
+        update(CrawlQueue)
+        .where(CrawlQueue.id.in_(owned_ids))
+        .values(status="pending", lease_owner=None, lease_expires_at=None)
+    )
+    return res.rowcount or 0
 
 
-async def defer(s: AsyncSession, queue_id: int, until: datetime) -> None:
+async def defer(s: AsyncSession, queue_id: int, until: datetime, worker_id: str, lease_gen: int) -> bool:
     """Politeness wait (crawl-delay / 429 window): back to the queue for later, no attempt consumed."""
-    await s.execute(update(CrawlQueue).where(CrawlQueue.id == queue_id).values(
+    if not await hold(s, queue_id, worker_id, lease_gen):
+        return False
+    await s.execute(update(CrawlQueue).where(CrawlQueue.id == queue_id, *_owned(worker_id, lease_gen)).values(
         status="pending", lease_owner=None, lease_expires_at=None, next_crawl_at=until))
+    return True
+
+
+async def requeue_for_js(s: AsyncSession, queue_id: int, worker_id: str, lease_gen: int, now: datetime) -> bool:
+    """Hand a static HTML shell back to the queue for Playwright rendering under the active, unexpired lease."""
+    if not await hold(s, queue_id, worker_id, lease_gen):
+        return False
+    await s.execute(update(CrawlQueue).where(CrawlQueue.id == queue_id, *_owned(worker_id, lease_gen)).values(
+        render_js=True, status="pending", lease_owner=None, lease_expires_at=None, next_crawl_at=now))
+    return True
 
 
 async def finish(s: AsyncSession, queue_id: int, *, outcome: str, http_status: int | None, error: str | None, now: datetime,
-                 retry_count: int, settings: Settings, retry_after: float | None = None) -> str:
+                 retry_count: int, settings: Settings, worker_id: str, lease_gen: int,
+                 retry_after: float | None = None) -> str:
     """Move a queue row to its next state after an attempt and return that state.
     ok -> completed (rescheduled for re-crawl) | transient -> retry_wait with exponential backoff (or failed once
-    retries are used up) | 401/403/451/robots -> blocked | 404/410/non-HTML -> skipped | other -> failed."""
+    retries are used up) | 401/403/451/robots -> blocked | 404/410/non-HTML -> skipped | other -> failed.
+    Only applies to the exact active, unexpired lease; missing/stale/expired leases fail closed and return "stale"."""
+    if not await hold(s, queue_id, worker_id, lease_gen):
+        return "stale"
     values: dict = {"lease_owner": None, "lease_expires_at": None, "last_crawled_at": now, "last_http_status": http_status,
                     "last_error": error}
     if outcome == "ok":
@@ -242,5 +330,5 @@ async def finish(s: AsyncSession, queue_id: int, *, outcome: str, http_status: i
         values.update(status="skipped")
     else:
         values.update(status="failed")
-    await s.execute(update(CrawlQueue).where(CrawlQueue.id == queue_id).values(**values))
-    return values["status"]
+    res = await s.execute(update(CrawlQueue).where(CrawlQueue.id == queue_id, *_owned(worker_id, lease_gen)).values(**values))
+    return "stale" if res.rowcount == 0 else values["status"]

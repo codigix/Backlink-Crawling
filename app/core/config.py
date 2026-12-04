@@ -118,6 +118,14 @@ class Settings(BaseSettings):
     def page_budget(self) -> int:
         return self.crawlee_max_pages_per_batch or self.crawlee_max_pages_per_business
 
+    # --- central scheduler (turns / priority / slots). Requires migration 0018. ---
+    scheduler_enabled: bool = Field(True, validation_alias="SCHEDULER_ENABLED")  # False = old behaviour: every business runs at once, no gating
+    scheduler_max_active_businesses: int = Field(10, validation_alias="SCHEDULER_MAX_ACTIVE_BUSINESSES")  # businesses holding a turn at once
+    scheduler_turn_seconds: float = Field(10800.0, validation_alias="SCHEDULER_TURN_SECONDS")  # 3 h of active time per turn
+    scheduler_max_accrual_gap_seconds: float = 900.0  # one accounting step never charges more (downtime is not execution time)
+    scheduler_timezone: str = Field("UTC", validation_alias="SCHEDULER_TIMEZONE")  # for naive datetimes sent to the admin API
+    scheduler_admin_token: SecretStr | None = Field(None, validation_alias="SCHEDULER_ADMIN_TOKEN")  # unset = admin routes refuse everything
+
     worker_poll_seconds: float = Field(5.0, validation_alias="WORKER_POLL_SECONDS")
     job_lease_seconds: int = 900
 

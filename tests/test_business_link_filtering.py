@@ -95,9 +95,13 @@ async def make_job(sf, bid, url, domain, others=None):
     item = svc.make_item(url, provider="keenable", priority=70, depth=0, source_ref="q:1")
     async with sf() as s, s.begin():
         await queue.enqueue(s, bid, [item], NOW, settings())
-        qid = (await s.execute(text("select id from crawl_queue where business_id = :b"), {"b": bid})).scalar_one()
-    return svc.Job(id=qid, business_id=bid, url=url, depth=0, provider="keenable", retry_count=0, render_js=False,
-                   target_domain=domain, keywords=[], others=others or {})
+        row = (await s.execute(text(
+            "UPDATE crawl_queue SET status = 'leased', lease_owner = 'w', "
+            "lease_expires_at = clock_timestamp() + interval '15 minutes', lease_gen = lease_gen + 1 "
+            "WHERE business_id = :b AND canonical_url = :c RETURNING id, lease_gen"),
+            {"b": bid, "c": item.canonical_url})).one()
+    return svc.Job(id=row.id, business_id=bid, url=url, depth=0, provider="keenable", retry_count=0, render_js=False,
+                   target_domain=domain, keywords=[], lease_gen=row.lease_gen, others=others or {})
 
 
 async def test_unrelated_links_never_inserted_and_other_business_gets_its_own_row(sf):
@@ -127,8 +131,8 @@ async def test_existing_backlinks_are_kept_and_global_dedup_does_not_hide_anothe
             (:b, 'hist-fp', :s, 'https://codigix.co/old', 'example.org', 'codigix.co', now(), now(), 'lost', 'a', :s, 'https://codigix.co/old')"""),
                         {"b": ids[A], "s": src})
     body = f'<a href="https://{A}/new">A</a><a href="https://{B}/">B</a>'
-    job = await make_job(sf, ids[A], src, A, {ids[B]: frozenset({B})})
     for _ in range(2):  # re-crawl: no duplicates
+        job = await make_job(sf, ids[A], src, A, {ids[B]: frozenset({B})})
         await svc.store_page(sf, settings(), job, requested_url=src, ex=page(body, A, src), status=200, worker_id="w", now=NOW,
                              others={ids[B]: page(body, B, src)})
     assert await scalar(sf, "select count(*) from backlink_records where fingerprint = 'hist-fp' and status = 'lost'") == 1  # history untouched

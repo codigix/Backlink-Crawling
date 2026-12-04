@@ -2,10 +2,9 @@ import asyncio
 from datetime import UTC, datetime
 
 from bs4 import BeautifulSoup
-from sqlalchemy import select, text
+from sqlalchemy import text
 
 from app.crawler.extractor import extract_page
-from app.models import CrawlQueue
 from app.repositories import crawl_queue_repository as queue
 from app.services import crawl_service as svc
 from app.services import onboarding_service
@@ -30,9 +29,13 @@ async def make_job(sf, business_id: int, url: str = SRC, depth: int = 0) -> svc.
     item = svc.make_item(url, provider="keenable", priority=70, depth=depth, source_ref="q:1")
     async with sf() as s, s.begin():
         await queue.enqueue(s, business_id, [item], NOW, settings())
-        row = (await s.execute(select(CrawlQueue).where(CrawlQueue.business_id == business_id, CrawlQueue.canonical_url == item.canonical_url))).scalar_one()
+        row = (await s.execute(text(
+            "UPDATE crawl_queue SET status = 'leased', lease_owner = 'w1', "
+            "lease_expires_at = clock_timestamp() + interval '15 minutes', lease_gen = lease_gen + 1 "
+            "WHERE business_id = :b AND canonical_url = :c RETURNING id, retry_count, lease_gen"),
+            {"b": business_id, "c": item.canonical_url})).one()
     return svc.Job(id=row.id, business_id=business_id, url=url, depth=depth, provider="keenable", retry_count=row.retry_count,
-                   render_js=False, target_domain="codigix.co", keywords=["seo"])
+                   render_js=False, target_domain="codigix.co", keywords=["seo"], lease_gen=row.lease_gen)
 
 
 async def store(sf, job, ex, status=200):
@@ -89,7 +92,7 @@ async def test_lost_link_only_after_successful_check_of_a_confirmed_link(sf):
     await store(sf, job, page('<a href="https://codigix.co/">Codigix</a>'))
     assert await scalar(sf, "select status from backlink_records") == "active"
     # transient failure (500) is NOT evidence: status unchanged, but the attempt is recorded
-    await svc.store_failure(sf, settings(), job, requested_url=SRC, outcome="http_transient", status=500, error="HTTP 500", worker_id="w1", now=NOW)
+    await svc.store_failure(sf, settings(), await make_job(sf, bid), requested_url=SRC, outcome="http_transient", status=500, error="HTTP 500", worker_id="w1", now=NOW)
     assert await scalar(sf, "select status from backlink_records") == "active"
     assert await scalar(sf, "select count(*) from backlink_verifications where result = 'unknown'") == 1
     # page loads fine but the link is gone -> LOST

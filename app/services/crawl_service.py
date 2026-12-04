@@ -43,6 +43,7 @@ class Job:
     target_domain: str
     keywords: list[str]
     batch_id: int | None = None
+    lease_gen: int | None = None  # fencing token of the lease this job was claimed under (None fails closed on writes)
     aliases: frozenset[str] = frozenset()  # owner-declared extra domains
     others: dict[int, frozenset[str]] = field(default_factory=dict)  # every OTHER tracked business: id -> target hostnames
 
@@ -246,70 +247,83 @@ async def _store_other_business(s: AsyncSession, job: Job, bid: int, ox: PageExt
     return len(rows), inserted
 
 
+class _StaleLease(Exception):
+    pass
+
+
 async def store_page(sf: async_sessionmaker, settings: Settings, job: Job, *, requested_url: str, ex: PageExtract,
                      status: int, worker_id: str, now: datetime, audit: dict | None = None,
                      others: dict[int, PageExtract] | None = None) -> dict[str, int]:
     """Persist one successfully fetched HTML page (single short transaction, no network inside). `others`: the same page's links
     to other tracked businesses ({business_id: extract}); each is stored for ITS business."""
     keys = sorted({url_key(requested_url), url_key(ex.source_url)})
-    async with sf() as s, s.begin():
-        attempt = CrawlAttempt(queue_id=job.id, business_id=job.business_id, worker_id=worker_id, started_at=now,
-                               finished_at=now, outcome="ok", http_status=status, links_found=len(ex.outlinks) + len(ex.backlinks),
-                               **_audit_cols({"final_url": ex.source_url, "anchors_extracted": ex.anchors_total,
-                                              "target_links_matched": len(ex.backlinks),
-                                              "page_state": page_state("ok", status, found=len(ex.backlinks))[0],
-                                              **(audit or {})}, job, requested_url))
-        s.add(attempt)
-        await s.flush()
-
-        base_fps = {backlink_fingerprint(ex.source_url, l.target_url, l.tag) for l in ex.backlinks}
-        existing_anchor = {}
-        if base_fps:
-            existing_anchor = {r[0]: r[1] for r in (await s.execute(text(
-                "SELECT fingerprint, normalized_anchor_text FROM backlink_records WHERE fingerprint = ANY(:f)"),
-                {"f": list(base_fps)})).all()}
-        rows, ambiguous = _rows_for_page(job, ex, status, now, existing_anchor)
-
-        inserted = 0
-        present_ids: dict[str, int] = {}
-        if rows:
-            sync = SyncHistory(business_id=job.business_id, provider="crawlee", sync_type="crawl", status="success", started_at=now,
-                               completed_at=now, records_received=len(rows), sync_metadata={"source_url": ex.source_url})
-            s.add(sync)
+    try:
+        async with sf() as s, s.begin():
+            if not await queue.hold(s, job.id, worker_id, job.lease_gen):  # stale/expired/missing lease: persist nothing
+                raise _StaleLease
+            attempt = CrawlAttempt(queue_id=job.id, business_id=job.business_id, worker_id=worker_id, started_at=now,
+                                   finished_at=now, outcome="ok", http_status=status, links_found=len(ex.outlinks) + len(ex.backlinks),
+                                   **_audit_cols({"final_url": ex.source_url, "anchors_extracted": ex.anchors_total,
+                                                  "target_links_matched": len(ex.backlinks),
+                                                  "page_state": page_state("ok", status, found=len(ex.backlinks))[0],
+                                                  **(audit or {})}, job, requested_url))
+            s.add(attempt)
             await s.flush()
-            present_ids, inserted, obs = await repo.upsert_crawled_backlinks(s, rows, sync_id=sync.id, now=now)
-            sync.records_inserted, sync.records_existing, sync.observations_recorded = inserted, len(present_ids) - inserted, obs
-            await s.execute(pg_insert(BacklinkVerification).values([
-                {"backlink_id": i, "attempt_id": attempt.id, "verified_at": now, "result": "present", "http_status": status}
-                for i in present_ids.values()]))
 
-        # Stored links that live on this page but were NOT found: verified absent (the page loaded fine).
-        stored = (await s.execute(text(
-            "SELECT id, status, source_target_fingerprint FROM backlink_records "
-            "WHERE business_id = :b AND normalized_source_url = ANY(:k)"), {"b": job.business_id, "k": keys})).all()
-        absent = [r for r in stored if r.id not in set(present_ids.values())]
-        unclear = [r for r in absent if r.source_target_fingerprint in ambiguous]  # several links, cannot tell which
-        clear = [r for r in absent if r.source_target_fingerprint not in ambiguous]
-        if clear:
-            await s.execute(text("""UPDATE backlink_records SET last_verified_at = :now, updated_at = :now,
-                status = CASE WHEN status = 'active' THEN 'lost' WHEN status = 'lost' THEN 'lost' ELSE 'unknown' END
-                WHERE id = ANY(:ids)"""), {"now": now, "ids": [r.id for r in clear]})
-            await s.execute(text("SELECT gap_mark_businesses(ARRAY[CAST(:b AS integer)])"), {"b": job.business_id})  # a link may have just turned 'lost'
-        verdicts = [(r.id, "absent") for r in clear] + [(r.id, "unknown") for r in unclear]
-        if verdicts:
-            await s.execute(pg_insert(BacklinkVerification).values([
-                {"backlink_id": i, "attempt_id": attempt.id, "verified_at": now, "result": res, "http_status": status}
-                for i, res in verdicts]))
+            base_fps = {backlink_fingerprint(ex.source_url, l.target_url, l.tag) for l in ex.backlinks}
+            existing_anchor = {}
+            if base_fps:
+                existing_anchor = {r[0]: r[1] for r in (await s.execute(text(
+                    "SELECT fingerprint, normalized_anchor_text FROM backlink_records WHERE fingerprint = ANY(:f)"),
+                    {"f": list(base_fps)})).all()}
+            rows, ambiguous = _rows_for_page(job, ex, status, now, existing_anchor)
 
-        other_links = other_inserted = 0
-        for obid, ox in (others or {}).items():
-            n, ins = await _store_other_business(s, job, obid, ox, status, now)
-            other_links, other_inserted = other_links + n, other_inserted + ins
+            inserted = 0
+            present_ids: dict[str, int] = {}
+            if rows:
+                sync = SyncHistory(business_id=job.business_id, provider="crawlee", sync_type="crawl", status="success", started_at=now,
+                                   completed_at=now, records_received=len(rows), sync_metadata={"source_url": ex.source_url})
+                s.add(sync)
+                await s.flush()
+                present_ids, inserted, obs = await repo.upsert_crawled_backlinks(s, rows, sync_id=sync.id, now=now)
+                sync.records_inserted, sync.records_existing, sync.observations_recorded = inserted, len(present_ids) - inserted, obs
+                await s.execute(pg_insert(BacklinkVerification).values([
+                    {"backlink_id": i, "attempt_id": attempt.id, "verified_at": now, "result": "present", "http_status": status}
+                    for i in present_ids.values()]))
 
-        items = select_outlinks(ex, job, settings, reg_domain_of_url(ex.source_url), job.id)
-        _, new_urls = await queue.enqueue(s, job.business_id, items, now, settings)
-        attempt.backlinks_found, attempt.new_urls_queued, attempt.backlinks_inserted = len(rows), new_urls, inserted
-        await queue.finish(s, job.id, outcome="ok", http_status=status, error=None, now=now, retry_count=job.retry_count, settings=settings)
+            # Stored links that live on this page but were NOT found: verified absent (the page loaded fine).
+            stored = (await s.execute(text(
+                "SELECT id, status, source_target_fingerprint FROM backlink_records "
+                "WHERE business_id = :b AND normalized_source_url = ANY(:k)"), {"b": job.business_id, "k": keys})).all()
+            absent = [r for r in stored if r.id not in set(present_ids.values())]
+            unclear = [r for r in absent if r.source_target_fingerprint in ambiguous]  # several links, cannot tell which
+            clear = [r for r in absent if r.source_target_fingerprint not in ambiguous]
+            if clear:
+                await s.execute(text("""UPDATE backlink_records SET last_verified_at = :now, updated_at = :now,
+                    status = CASE WHEN status = 'active' THEN 'lost' WHEN status = 'lost' THEN 'lost' ELSE 'unknown' END
+                    WHERE id = ANY(:ids)"""), {"now": now, "ids": [r.id for r in clear]})
+                await s.execute(text("SELECT gap_mark_businesses(ARRAY[CAST(:b AS integer)])"), {"b": job.business_id})  # a link may have just turned 'lost'
+            verdicts = [(r.id, "absent") for r in clear] + [(r.id, "unknown") for r in unclear]
+            if verdicts:
+                await s.execute(pg_insert(BacklinkVerification).values([
+                    {"backlink_id": i, "attempt_id": attempt.id, "verified_at": now, "result": res, "http_status": status}
+                    for i, res in verdicts]))
+
+            other_links = other_inserted = 0
+            for obid, ox in (others or {}).items():
+                n, ins = await _store_other_business(s, job, obid, ox, status, now)
+                other_links, other_inserted = other_links + n, other_inserted + ins
+
+            items = select_outlinks(ex, job, settings, reg_domain_of_url(ex.source_url), job.id)
+            _, new_urls = await queue.enqueue(s, job.business_id, items, now, settings)
+            attempt.backlinks_found, attempt.new_urls_queued, attempt.backlinks_inserted = len(rows), new_urls, inserted
+            final = await queue.finish(s, job.id, outcome="ok", http_status=status, error=None, now=now, retry_count=job.retry_count,
+                                       settings=settings, worker_id=worker_id, lease_gen=job.lease_gen)
+            if final == "stale":
+                raise _StaleLease
+    except _StaleLease:
+        return {"stale": 1, "backlinks": 0, "inserted": 0, "absent": 0, "new_urls": 0,
+                "other_business_backlinks": 0, "other_business_inserted": 0}
     return {"backlinks": len(rows), "inserted": inserted, "absent": len(clear), "new_urls": new_urls,
             "other_business_backlinks": other_links, "other_business_inserted": other_inserted}
 
@@ -331,37 +345,55 @@ async def store_failure(sf: async_sessionmaker, settings: Settings, job: Job, *,
                         status: int | None, error: str, worker_id: str, now: datetime, audit: dict | None = None,
                         retry_after: float | None = None) -> str:
     state, category = page_state(outcome, status, error)
-    async with sf() as s, s.begin():
-        attempt = CrawlAttempt(queue_id=job.id, business_id=job.business_id, worker_id=worker_id, started_at=now, finished_at=now,
-                               outcome={"timeout": "timeout", "blocked": "blocked", "skipped": "http_error", "failed": "http_error",
-                                        "http_transient": "http_error"}.get(outcome, "error"),
-                               http_status=status, error=(error or "")[:500],
-                               **_audit_cols({**(audit or {}), "page_state": state, "failure_category": category}, job, requested_url))
-        s.add(attempt)
-        await s.flush()
-        await _verification_unknown(s, job, [url_key(requested_url)], status, attempt.id, now)
-        final = await queue.finish(s, job.id, outcome=outcome, http_status=status, error=(error or "")[:500], now=now,
-                                   retry_count=job.retry_count, settings=settings, retry_after=retry_after)
-        if final == "failed" and outcome in ("timeout", "error", "http_transient"):
-            attempt.page_state = "FAILED_AFTER_RETRIES"  # retries used up; failure_category keeps the underlying cause
-        return final
+    try:
+        async with sf() as s, s.begin():
+            if not await queue.hold(s, job.id, worker_id, job.lease_gen):
+                raise _StaleLease
+            attempt = CrawlAttempt(queue_id=job.id, business_id=job.business_id, worker_id=worker_id, started_at=now, finished_at=now,
+                                   outcome={"timeout": "timeout", "blocked": "blocked", "skipped": "http_error", "failed": "http_error",
+                                            "http_transient": "http_error"}.get(outcome, "error"),
+                                   http_status=status, error=(error or "")[:500],
+                                   **_audit_cols({**(audit or {}), "page_state": state, "failure_category": category}, job, requested_url))
+            s.add(attempt)
+            await s.flush()
+            await _verification_unknown(s, job, [url_key(requested_url)], status, attempt.id, now)
+            final = await queue.finish(s, job.id, outcome=outcome, http_status=status, error=(error or "")[:500], now=now,
+                                       retry_count=job.retry_count, settings=settings, retry_after=retry_after,
+                                       worker_id=worker_id, lease_gen=job.lease_gen)
+            if final == "stale":
+                raise _StaleLease
+            if final == "failed" and outcome in ("timeout", "error", "http_transient"):
+                attempt.page_state = "FAILED_AFTER_RETRIES"  # retries used up; failure_category keeps the underlying cause
+            return final
+    except _StaleLease:
+        return "stale"
 
 
-async def record_interrupted(sf: async_sessionmaker, job: Job, *, worker_id: str, now: datetime, audit: dict | None = None) -> None:
+async def record_interrupted(sf: async_sessionmaker, job: Job, *, worker_id: str, now: datetime, audit: dict | None = None) -> bool:
     """Shutdown cut this fetch short. The job goes straight back to the queue: no retry consumed, never 'no backlink'."""
-    async with sf() as s, s.begin():
-        s.add(CrawlAttempt(queue_id=job.id, business_id=job.business_id, worker_id=worker_id, started_at=now, finished_at=now,
-                           outcome="interrupted", error="interrupted by shutdown",
-                           **_audit_cols({**(audit or {}), "page_state": "INTERRUPTED", "failure_category": "interrupted"}, job, job.url)))
-        await queue.release_unfinished(s, worker_id, [job.id])
+    try:
+        async with sf() as s, s.begin():
+            if not await queue.hold(s, job.id, worker_id, job.lease_gen):
+                raise _StaleLease
+            s.add(CrawlAttempt(queue_id=job.id, business_id=job.business_id, worker_id=worker_id, started_at=now, finished_at=now,
+                               outcome="interrupted", error="interrupted by shutdown",
+                               **_audit_cols({**(audit or {}), "page_state": "INTERRUPTED", "failure_category": "interrupted"}, job, job.url)))
+            if await queue.release_unfinished(s, worker_id, [job.id], {job.id: job.lease_gen}) == 0:
+                raise _StaleLease
+            return True
+    except _StaleLease:
+        return False
 
 
 async def record_attempt(sf: async_sessionmaker, job: Job, *, worker_id: str, now: datetime, outcome: str, status: int | None,
-                         audit: dict) -> None:
-    """An attempt that is neither a stored page nor a failure (e.g. static fetch handed over to the browser renderer)."""
+                         audit: dict) -> bool:
+    """An attempt that is neither a stored page nor a failure (e.g. static fetch handed over to the browser renderer). False = stale lease."""
     async with sf() as s, s.begin():
+        if not await queue.hold(s, job.id, worker_id, job.lease_gen):
+            return False
         s.add(CrawlAttempt(queue_id=job.id, business_id=job.business_id, worker_id=worker_id, started_at=now, finished_at=now,
                            outcome=outcome, http_status=status, **_audit_cols(audit, job, job.url)))
+    return True
 
 
 async def finalize_business(sf: async_sessionmaker, settings: Settings, business_id: int, now: datetime) -> None:

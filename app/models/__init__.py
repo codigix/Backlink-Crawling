@@ -7,6 +7,7 @@ from app.models.competitor import BusinessCompetitor, BusinessGapRow, BusinessGa
 from app.models.pipeline import (BacklinkVerification, BusinessProfile, BusinessSearchQuery, CrawlAttempt, CrawlQueue,
                                  DiscoveredPage, DiscoveredPageSource, DiscoveryBatch, PipelineRun, PipelineState,
                                  BusinessTargetDomain, DomainThrottle, RobotsPolicyCache)
+from app.models.scheduler import BusinessSchedule, ExecutionTurn, ScheduleBlock, ScheduleSlot, SchedulerEvent, SlotAssignment
 from app.models.referring_domain import ReferringDomain
 from app.models.sync_history import SyncHistory
 

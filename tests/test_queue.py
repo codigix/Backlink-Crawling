@@ -1,9 +1,8 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, text
+from sqlalchemy import text
 
-from app.models import CrawlQueue
 from app.repositories import crawl_queue_repository as queue
 from app.services import crawl_service as svc
 from app.services import onboarding_service
@@ -130,22 +129,28 @@ async def test_finish_states_and_recrawl_reschedules_the_same_row(sf):
     b = await biz(sf)
     urls = [f"https://s{i}.example.org/" for i in range(6)]
     await put(sf, b, [item(u) for u in urls])
-    st = settings(CRAWLEE_MAX_RETRIES=2, CRAWLEE_RECRAWL_DAYS=30, CRAWLEE_RETRY_BACKOFF_SECONDS=100)
-    async with sf() as s:
-        rows = (await s.execute(select(CrawlQueue).order_by(CrawlQueue.id))).scalars().all()
+    st = settings(CRAWLEE_MAX_RETRIES=2, CRAWLEE_RECRAWL_DAYS=30, CRAWLEE_RETRY_BACKOFF_SECONDS=100,
+                  CRAWLEE_MAX_LEASED_PER_BUSINESS=10, CRAWLEE_PER_DOMAIN_BATCH=10)
+    now = datetime.now(UTC)
+    rows = sorted(await lease(sf, "w1", now=now, st=st), key=lambda r: r.id)
     plan = ["ok", "http_transient", "blocked", "skipped", "failed", "timeout"]
     async with sf() as s, s.begin():
-        got = [await queue.finish(s, r.id, outcome=o, http_status=200, error=None, now=NOW, retry_count=0, settings=st)
+        got = [await queue.finish(s, r.id, outcome=o, http_status=200, error=None, now=now, retry_count=0, settings=st,
+                                  worker_id=r.lease_owner, lease_gen=r.lease_gen)
                for r, o in zip(rows, plan)]
     assert got == ["completed", "retry_wait", "blocked", "skipped", "failed", "retry_wait"]
-    assert await scalar(sf, "select next_crawl_at - :n from crawl_queue where id = :i", n=NOW, i=rows[0].id) == timedelta(days=30)
-    assert await scalar(sf, "select next_crawl_at - :n from crawl_queue where id = :i", n=NOW, i=rows[1].id) == timedelta(seconds=100)
-    async with sf() as s, s.begin():  # exponential backoff, then give up after CRAWLEE_MAX_RETRIES
-        assert await queue.finish(s, rows[1].id, outcome="timeout", http_status=None, error="t", now=NOW, retry_count=1, settings=st) == "retry_wait"
-        assert await queue.finish(s, rows[1].id, outcome="timeout", http_status=None, error="t", now=NOW, retry_count=2, settings=st) == "failed"
+    assert await scalar(sf, "select next_crawl_at - :n from crawl_queue where id = :i", n=now, i=rows[0].id) == timedelta(days=30)
+    assert await scalar(sf, "select next_crawl_at - :n from crawl_queue where id = :i", n=now, i=rows[1].id) == timedelta(seconds=100)
+    for rc, exp_status in ((1, "retry_wait"), (2, "failed")):  # exponential backoff, then give up after CRAWLEE_MAX_RETRIES
+        async with sf() as s, s.begin():
+            await s.execute(text("UPDATE crawl_queue SET next_crawl_at = :n WHERE id = :i"), {"n": now, "i": rows[1].id})
+        [r1] = await lease(sf, "w1", now=now, st=st)
+        async with sf() as s, s.begin():
+            assert await queue.finish(s, rows[1].id, outcome="timeout", http_status=None, error="t", now=now, retry_count=rc,
+                                      settings=st, worker_id="w1", lease_gen=r1.lease_gen) == exp_status
     # due re-crawl: the SAME row goes back to pending; no second row is created
     async with sf() as s, s.begin():
-        _, due = await queue.recover_and_schedule(s, NOW + timedelta(days=31), st)
+        _, due = await queue.recover_and_schedule(s, now + timedelta(days=31), st)
     assert due == 1 and await scalar(sf, "select count(*) from crawl_queue") == 6
     assert await scalar(sf, "select status from crawl_queue where id = :i", i=rows[0].id) == "pending"
 
@@ -153,9 +158,9 @@ async def test_finish_states_and_recrawl_reschedules_the_same_row(sf):
 async def test_shutdown_releases_unfinished_leases(sf):
     b = await biz(sf)
     await put(sf, b, [item("https://x.example.org/a"), item("https://y.example.org/a")])
-    got = await lease(sf, "w1")
+    got = await lease(sf, "w1", now=datetime.now(UTC))
     async with sf() as s, s.begin():
-        await queue.release_unfinished(s, "w1", [r.id for r in got])
+        await queue.release_unfinished(s, "w1", [r.id for r in got], {r.id: r.lease_gen for r in got})
     assert await scalar(sf, "select count(*) from crawl_queue where status = 'pending' and lease_owner is null") == 2
 
 

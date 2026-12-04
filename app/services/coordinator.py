@@ -20,7 +20,7 @@ from app.integrations.keenable import KeenableClient
 from app.integrations.llm import LLMClient
 from app.models import Business, BusinessProfile, BusinessSearchQuery, DiscoveryBatch, PipelineState
 from app.repositories import crawl_queue_repository as queue
-from app.services import query_rotation, query_service
+from app.services import query_rotation, query_service, scheduler
 from app.services.crawl_service import make_item
 from app.services.profile_service import BusinessProfileModel
 from app.services.sync_service import utcnow
@@ -91,8 +91,12 @@ async def step_business(sf, settings, llm, keenable, bid: int, status: str, next
                                     .values(status="SEARCH_PENDING", lease_expires_at=None))
                 return 1
             return 0
+        if not await scheduler.is_active(sf, settings, bid):  # no turn (preempted/blocked/waiting): no new Keenable request
+            return 0
         return int(await run_search(sf, settings, keenable, batch, now))
     if status != "RUNNING" or (next_attempt and next_attempt > now):
+        return 0
+    if not await scheduler.is_active(sf, settings, bid):
         return 0
     return int(await start_next_batch(sf, settings, llm, bid, now))
 

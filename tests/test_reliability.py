@@ -152,10 +152,10 @@ async def test_retries_exhaust_to_failed_after_retries(sf, web):
 async def lease_jobs(sf, st, worker_id="w-int"):
     async with sf() as s, s.begin():
         rows = await queue.lease(s, worker_id, utcnow(), st)
-        snap = [(r.id, r.business_id, r.url, r.depth, r.provider, r.retry_count, r.render_js, r.batch_id) for r in rows]
+        snap = [(r.id, r.business_id, r.url, r.depth, r.provider, r.retry_count, r.render_js, r.batch_id, r.lease_gen) for r in rows]
         ctx = await svc.load_job_context(s, {r[1] for r in snap})
     return [svc.Job(id=i, business_id=b, url=u, depth=d, provider=p, retry_count=rc, render_js=js, target_domain=ctx[b][0],
-                    keywords=ctx[b][1], aliases=ctx[b][2], batch_id=bt) for i, b, u, d, p, rc, js, bt in snap]
+                    keywords=ctx[b][1], aliases=ctx[b][2], batch_id=bt, lease_gen=lg) for i, b, u, d, p, rc, js, bt, lg in snap]
 
 
 async def test_shutdown_abort_is_interrupted_resumable_and_costs_no_retry(sf, web):

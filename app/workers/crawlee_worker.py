@@ -21,7 +21,7 @@ from app.integrations.keenable import KeenableClient
 from app.integrations.llm import build_llm
 from app.repositories import crawl_queue_repository as queue
 from app.services import crawl_service as svc
-from app.services import competitor_sync, coordinator, gap_snapshot, target_domain_resolver
+from app.services import competitor_sync, coordinator, gap_snapshot, scheduler, target_domain_resolver
 from app.services import discovery_service as discovery
 from app.services.sync_service import utcnow
 
@@ -54,14 +54,14 @@ class Worker:
         async with self.sf() as s, s.begin():
             recovered, rescheduled = await queue.recover_and_schedule(s, now, self.settings)
             rows = await queue.lease(s, self.worker_id, now, self.settings)
-            snapshot = [(r.id, r.business_id, r.url, r.depth, r.provider, r.retry_count, r.render_js, r.batch_id) for r in rows]
+            snapshot = [(r.id, r.business_id, r.url, r.depth, r.provider, r.retry_count, r.render_js, r.batch_id, r.lease_gen) for r in rows]
             ctx = await svc.load_job_context(s, {r[1] for r in snapshot}) if snapshot else {}
             tracked = await target_domain_resolver.all_business_targets(s) if snapshot else {}  # cached: no query per job
         if recovered or rescheduled:
             log(logger, "queue maintenance", recovered_leases=recovered, recrawls_scheduled=rescheduled)
         jobs = [svc.Job(id=i, business_id=b, url=u, depth=d, provider=p, retry_count=rc, render_js=js,
-                        target_domain=ctx[b][0], keywords=ctx[b][1], aliases=ctx[b][2], batch_id=bt,
-                        others={k: v for k, v in tracked.items() if k != b}) for i, b, u, d, p, rc, js, bt in snapshot if b in ctx]
+                        target_domain=ctx[b][0], keywords=ctx[b][1], aliases=ctx[b][2], batch_id=bt, lease_gen=lg,
+                        others={k: v for k, v in tracked.items() if k != b}) for i, b, u, d, p, rc, js, bt, lg in snapshot if b in ctx]
         if not jobs:
             return None
         stats = await crawl_batch(self.sf, self.settings, self.worker_id, jobs, self.stop)
@@ -78,6 +78,8 @@ class Worker:
             n = await discovery.schedule_rediscovery(self.sf, self.settings)
             if n:
                 log(logger, "rediscovery scheduled", businesses=n)
+        if self.settings.scheduler_enabled:
+            await scheduler.tick(self.sf, self.settings)  # turns first: everything below only serves businesses that hold one
         did = await self.run_pipeline_jobs()
         # coordinator: finishes completed batches and starts the next search; stateless, so restarts just continue
         steps = await coordinator.coordinate_once(self.sf, self.settings, self.llm, self.keenable)
@@ -92,6 +94,8 @@ class Worker:
         log(logger, "worker started", worker=self.worker_id, llm=getattr(self.llm, "model", None) or "fallback-only",
             keenable=bool(self.keenable))
         streak = 0
+        if self.settings.scheduler_enabled:
+            await scheduler.on_worker_start(self.sf)
         while not self.stop.is_set():
             try:
                 busy = await self.tick()
