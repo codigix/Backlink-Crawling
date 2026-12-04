@@ -16,6 +16,8 @@ class BacklinkRecord(Base, Timestamps):
         Index("ix_backlink_business_srcurl", "business_id", "normalized_source_url"),
         # backlink-gap anti-join: "does this business already have a link from this source domain?"
         Index("ix_backlink_business_srcdomain", "business_id", "source_domain"),
+        # /status "backlinks_by_status": index-only GROUP BY instead of scanning every row of the business (migration 0021)
+        Index("ix_backlink_business_status", "business_id", "status"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)

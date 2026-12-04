@@ -1,0 +1,9 @@
+{"requests": 5602, "rps": 140.1, "errors": 0, "timeouts": 0, "p50": 61.6, "p95": 259.8, "p99": 478.0, "max": 1120.8, "pool_wait_p50": 1.7, "pool_wait_p99": 65.8, "cpu_avg": 92.1, "mem_avg": 86.9, "api_rss_mb": 4, "workers_result": {"workers": 4, "pages": 1718, "errors": 0, "pages_per_s": 31.1}, "label": "before", "workers": 4}
+{"urls": {"n": 1102, "p50": 56.4, "p95": 240.3, "p99": 466.1}, "status": {"n": 1101, "p50": 58.0, "p95": 246.0, "p99": 468.9}, "referring_domains": {"n": 1171, "p50": 62.6, "p95": 264.0, "p99": 431.9}, "backlinks": {"n": 1098, "p50": 65.6, "p95": 271.9, "p99": 484.4}, "businesses": {"n": 1130, "p50": 68.4, "p95": 302.2, "p99": 518.2}}
+pg samples (active|total): ['2|44', '2|50', '3|50', '3|50']
+{"requests": 7984, "rps": 199.6, "errors": 0, "timeouts": 0, "p50": 44.8, "p95": 180.2, "p99": 305.7, "max": 529.5, "pool_wait_p50": 1.6, "pool_wait_p99": 92.2, "cpu_avg": 99.1, "mem_avg": 91.6, "api_rss_mb": 4, "workers_result": {"workers": 6, "pages": 2343, "errors": 0, "pages_per_s": 40.3}, "label": "before", "workers": 6}
+{"urls": {"n": 1601, "p50": 40.1, "p95": 149.1, "p99": 286.1}, "status": {"n": 1570, "p50": 40.3, "p95": 138.1, "p99": 278.8}, "backlinks": {"n": 1617, "p50": 48.6, "p95": 189.9, "p99": 307.3}, "referring_domains": {"n": 1651, "p50": 49.2, "p95": 193.4, "p99": 302.0}, "businesses": {"n": 1545, "p50": 53.1, "p95": 203.3, "p99": 338.4}}
+pg samples (active|total): ['4|63', '2|70', '3|70', '5|70']
+  File "C:\Users\User\AppData\Local\Programs\Python\Python312\Lib\json\decoder.py", line 356, in raw_decode
+    raise JSONDecodeError("Expecting value", s, err.value) from None
+json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)

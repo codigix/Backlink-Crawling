@@ -5,7 +5,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.routes import backlinks, businesses, competitors, discovery, pipeline, referring_domains, scheduler_admin, seeds
 from app.core.config import Settings, get_settings
-from app.core.database import make_engine, make_session_factory
+from app.core.database import make_api_engine, make_session_factory
 from app.core.logging import setup_logging
 from app.integrations.apibacklinks import APIBacklinksProvider
 from app.integrations.base import BacklinkProvider
@@ -29,8 +29,8 @@ def create_app(settings: Settings | None = None, providers: list[BacklinkProvide
     async def lifespan(app: FastAPI):
         engine = None
         if session_factory is None:
-            # a runaway read query is cancelled by PostgreSQL instead of holding a pooled connection
-            engine = make_engine(settings, connect_args={"server_settings": {"statement_timeout": str(settings.api_statement_timeout_ms)}})
+            # own bounded pool + statement_timeout: a runaway read query is cancelled by PostgreSQL instead of holding a connection
+            engine = make_api_engine(settings)
             app.state.session_factory = make_session_factory(engine)
         yield
         if engine:

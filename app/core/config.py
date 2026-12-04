@@ -22,8 +22,25 @@ class Settings(BaseSettings):
         "postgresql+asyncpg://postgres:postgres@localhost:5432/backlink_finder",
         validation_alias="BF_DATABASE_URL",
     )
-    db_pool_size: int = 10
+    db_pool_size: int = 10  # legacy shared default (alembic / tools); the API and the worker use their own pool settings below
     db_max_overflow: int = 10
+    # --- Connection budget. PostgreSQL max_connections is shared by EVERY process, so each process type gets its own bounded pool:
+    #   total = api_processes * (api_pool + api_overflow) + worker_processes * (worker_pool + worker_overflow) + admin
+    # Defaults: 2 API procs * 12 + 6 workers * 5 + 10 admin = 64 of 100. Hard caps per role: scripts/db_roles.sql.
+    api_database_url: str | None = Field(None, validation_alias="API_DATABASE_URL")  # e.g. role bf_api; None = database_url
+    worker_database_url: str | None = Field(None, validation_alias="WORKER_DATABASE_URL")  # e.g. role bf_worker; None = database_url
+    api_db_pool_size: int = Field(8, validation_alias="API_DB_POOL_SIZE")
+    api_db_max_overflow: int = Field(4, validation_alias="API_DB_MAX_OVERFLOW")
+    api_db_pool_timeout: float = Field(10.0, validation_alias="API_DB_POOL_TIMEOUT")  # seconds a request waits for a connection before failing
+    worker_db_pool_size: int = Field(5, validation_alias="WORKER_DB_POOL_SIZE")
+    worker_db_max_overflow: int = Field(0, validation_alias="WORKER_DB_MAX_OVERFLOW")
+    # --- DB-pressure-aware dispatch (app/services/db_pressure.py) ---
+    db_pressure_enabled: bool = Field(True, validation_alias="DB_PRESSURE_ENABLED")
+    db_pressure_high_util: float = Field(0.70, validation_alias="DB_PRESSURE_HIGH_UTIL")  # connections / usable max_connections
+    db_pressure_critical_util: float = Field(0.85, validation_alias="DB_PRESSURE_CRITICAL_UTIL")
+    db_pressure_lock_waiters: int = Field(5, validation_alias="DB_PRESSURE_LOCK_WAITERS")  # HIGH at this many lock waits, CRITICAL at twice
+    db_pressure_cache_seconds: float = Field(3.0, validation_alias="DB_PRESSURE_CACHE_SECONDS")
+    worker_db_pool_timeout: float = Field(60.0, validation_alias="WORKER_DB_POOL_TIMEOUT")
     api_statement_timeout_ms: int = Field(15000, validation_alias="API_STATEMENT_TIMEOUT_MS")  # HTTP engine only; workers/ingestion are not limited
 
     refresh_interval_days: int = Field(18, validation_alias="BACKLINK_REFRESH_INTERVAL_DAYS")

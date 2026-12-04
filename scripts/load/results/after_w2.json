@@ -1,0 +1,61 @@
+{
+ "requests": 12049,
+ "rps": 301.2,
+ "errors": 0,
+ "timeouts": 0,
+ "p50": 30.1,
+ "p95": 93.2,
+ "p99": 187.9,
+ "max": 567.6,
+ "pool_wait_p50": 1.6,
+ "pool_wait_p99": 22.4,
+ "cpu_avg": 84.9,
+ "mem_avg": 81.7,
+ "pg_active_total_samples": [
+  "1|14",
+  "0|18",
+  "1|18",
+  "2|18"
+ ],
+ "per_endpoint": {
+  "urls": {
+   "n": 2463,
+   "p50": 26.6,
+   "p95": 84.1,
+   "p99": 162.2
+  },
+  "status": {
+   "n": 2407,
+   "p50": 27.0,
+   "p95": 88.5,
+   "p99": 182.6
+  },
+  "backlinks": {
+   "n": 2457,
+   "p50": 31.3,
+   "p95": 96.9,
+   "p99": 187.9
+  },
+  "businesses": {
+   "n": 2427,
+   "p50": 36.1,
+   "p95": 100.0,
+   "p99": 200.6
+  },
+  "referring_domains": {
+   "n": 2295,
+   "p50": 31.8,
+   "p95": 100.4,
+   "p99": 204.5
+  }
+ },
+ "api_rss_mb": 125,
+ "workers_result": {
+  "workers": 2,
+  "pages": 1160,
+  "errors": 0,
+  "pages_per_s": 24.0
+ },
+ "label": "after",
+ "workers": 2
+}

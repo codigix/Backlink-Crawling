@@ -107,6 +107,7 @@ class CrawlQueue(Base):
         Index("ix_crawl_eligible", "business_id", text("priority DESC"), "next_crawl_at", "id",
               postgresql_where=text("status IN ('pending','retry_wait')")),
         # Lease recovery scans only rows that currently hold a lease.
+        Index("ix_crawl_business_nonverify", "business_id", postgresql_where=text("provider <> 'verification'")),  # /status lifetime_pages (0021)
         Index("ix_crawl_leases", "lease_expires_at", postgresql_where=text("status IN ('leased','running')")),
         # Re-crawl scheduler: finished rows that are due again.
         Index("ix_crawl_recrawl_due", "next_crawl_at", postgresql_where=text("status = 'completed'")),

@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from app.crawler import compat  # noqa: F401,E402
 from app.core.config import Settings  # noqa: E402
-from app.core.database import make_engine, make_session_factory  # noqa: E402
+from app.core.database import make_session_factory, make_worker_engine  # noqa: E402
 from app.crawler.extractor import ExtractedLink, OutLink, PageExtract  # noqa: E402
 from app.repositories import crawl_queue_repository as queue  # noqa: E402
 from app.services import crawl_service as svc  # noqa: E402
@@ -25,7 +25,7 @@ def _page(job, i):
 
 async def one_worker(wid, seconds, conc, fin_every, out):
     s = Settings(_env_file=None, SCHEDULER_ENABLED=False, CRAWLEE_HOST_MIN_INTERVAL=0)
-    eng = make_engine(s, **{"pool_size": int(os.environ.get("WORKER_POOL", s.db_pool_size)), "max_overflow": 0})
+    eng = make_worker_engine(s)  # the real worker engine (pool size / role come from env)
     sf = make_session_factory(eng)
     worker_id = f"sim-{os.getpid()}"
     end, pages, errs, seen = time.time() + seconds, 0, 0, {}

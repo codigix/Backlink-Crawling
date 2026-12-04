@@ -13,7 +13,7 @@ import socket
 import uuid
 
 from app.core.config import Settings, get_settings
-from app.core.database import make_engine, make_session_factory
+from app.core.database import make_session_factory, make_worker_engine
 from app.core.logging import log, setup_logging
 from app.crawler.runner import check_crawler_config, crawl_batch
 from app.integrations.apibacklinks import APIBacklinksProvider
@@ -21,7 +21,7 @@ from app.integrations.keenable import KeenableClient
 from app.integrations.llm import build_llm
 from app.repositories import crawl_queue_repository as queue
 from app.services import crawl_service as svc
-from app.services import competitor_sync, coordinator, gap_snapshot, scheduler, target_domain_resolver
+from app.services import competitor_sync, coordinator, db_pressure, gap_snapshot, scheduler, target_domain_resolver
 from app.services import discovery_service as discovery
 from app.services.sync_service import utcnow
 
@@ -49,11 +49,11 @@ class Worker:
             n += 1
         return n
 
-    async def crawl_once(self) -> dict | None:
+    async def crawl_once(self, lease_settings: Settings | None = None) -> dict | None:
         now = utcnow()
         async with self.sf() as s, s.begin():
             recovered, rescheduled = await queue.recover_and_schedule(s, now, self.settings)
-            rows = await queue.lease(s, self.worker_id, now, self.settings)
+            rows = await queue.lease(s, self.worker_id, now, lease_settings or self.settings)
             snapshot = [(r.id, r.business_id, r.url, r.depth, r.provider, r.retry_count, r.render_js, r.batch_id, r.lease_gen) for r in rows]
             ctx = await svc.load_job_context(s, {r[1] for r in snapshot}) if snapshot else {}
             tracked = await target_domain_resolver.all_business_targets(s) if snapshot else {}  # cached: no query per job
@@ -73,7 +73,10 @@ class Worker:
     async def tick(self) -> bool:
         """One scheduling round. True if any work was done (the loop then immediately goes again)."""
         loop_t = asyncio.get_running_loop().time()
-        if loop_t - self.last_rediscovery > 3600:
+        pressure = await db_pressure.level(self.sf, self.settings)
+        if pressure != db_pressure.NORMAL:
+            log(logger, "db pressure: throttling background work", level=pressure)
+        if pressure == db_pressure.NORMAL and loop_t - self.last_rediscovery > 3600:
             self.last_rediscovery = loop_t
             n = await discovery.schedule_rediscovery(self.sf, self.settings)
             if n:
@@ -84,10 +87,15 @@ class Worker:
         # coordinator: finishes completed batches and starts the next search; stateless, so restarts just continue
         steps = await coordinator.coordinate_once(self.sf, self.settings, self.llm, self.keenable)
         # competitor backlink ingestion / 18-day refresh: atomic leases, one job per competitor domain
-        comp = await competitor_sync.run_due(self.sf, self.settings, self.competitor_provider, self.worker_id) if self.competitor_provider else 0
+        calm = pressure == db_pressure.NORMAL  # HIGH/CRITICAL: bulk writers and low-priority jobs wait for the DB to recover
+        comp = await competitor_sync.run_due(self.sf, self.settings, self.competitor_provider, self.worker_id) if self.competitor_provider and calm else 0
         # backlink-gap snapshots: built here (leased, atomic), never inside a GET; runs even when no competitor provider is configured
-        gap = await gap_snapshot.run_due(self.sf, self.settings, self.worker_id)
-        stats = await self.crawl_once()
+        gap = await gap_snapshot.run_due(self.sf, self.settings, self.worker_id) if calm else 0
+        stats = None
+        if pressure == db_pressure.NORMAL:
+            stats = await self.crawl_once()
+        elif pressure == db_pressure.HIGH:  # half-size batches keep the crawl moving while the DB recovers
+            stats = await self.crawl_once(self.settings.model_copy(update={"crawlee_batch_size": max(1, self.settings.crawlee_batch_size // 2)}))
         return bool(did or steps or comp or gap or stats)
 
     async def run_forever(self) -> None:
@@ -124,7 +132,7 @@ async def main() -> None:
         log(logger, "crawler configuration ok", **check_crawler_config(settings))
     except Exception as e:  # noqa: BLE001
         raise SystemExit(f"FATAL crawler configuration error (Crawlee version/code mismatch): {type(e).__name__}: {e}") from e
-    engine = make_engine(settings)
+    engine = make_worker_engine(settings)
     sf = make_session_factory(engine)
     worker = Worker(settings, sf, build_llm(settings), KeenableClient(settings) if settings.keenable_api_key else None)
     loop = asyncio.get_running_loop()
