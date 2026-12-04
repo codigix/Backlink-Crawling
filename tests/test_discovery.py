@@ -273,7 +273,7 @@ async def test_query_generation_tops_up_with_templates_and_works_without_llm():
     qs = await query_service.generate_queries(None, model(), DOMAIN, settings(DISCOVERY_MAX_SEARCH_QUERIES=15))
     texts = [q.lower() for q, _ in qs]
     assert 5 <= len(qs) <= 15 and any("codigix" in t for t in texts) and "codigix" in texts
-    assert {c for _, c in qs} >= {"branded", "brand_mention", "service", "directories"}
+    assert {c for _, c in qs} >= {"branded", "brand_mention", "service", "brand_location", "platform"}  # grounded types fill the first batch
     partial = await query_service.generate_queries(FakeLLM({"queries": [{"query": "codigix seo agency", "category": "service"}]}),
                                                    model(), DOMAIN, settings())
     assert len(partial) > 1 and partial[0][0] == "codigix seo agency"
@@ -586,8 +586,8 @@ def test_expanded_templates_are_distinct_combinations_in_priority_order():
     from app.services.query_rotation import CATEGORY_RANK, expanded_templates
     t = expanded_templates(model(), DOMAIN)
     ranks = [CATEGORY_RANK.get(x["category"], 90) for x in t]
-    assert ranks[0] == 10 and len({x["query"].lower() for x in t}) > 15
-    assert t[0]["category"] == "brand_mention" and "codigix" in t[0]["query"].lower()
+    assert len({x["query"].lower() for x in t}) > 15  # grounded, profile-specific queries lead
+    assert t[0]["category"] == "brand_location" and "codigix" in t[0]["query"].lower()
 
 
 async def test_exact_name_queries_run_before_other_categories(sf):

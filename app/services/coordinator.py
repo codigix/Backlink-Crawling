@@ -20,7 +20,7 @@ from app.integrations.keenable import KeenableClient
 from app.integrations.llm import LLMClient
 from app.models import Business, BusinessProfile, BusinessSearchQuery, DiscoveryBatch, PipelineState
 from app.repositories import crawl_queue_repository as queue
-from app.services import query_rotation, query_service, scheduler
+from app.services import query_rotation, query_service, result_filter, scheduler
 from app.services.crawl_service import make_item
 from app.services.profile_service import BusinessProfileModel
 from app.services.sync_service import utcnow
@@ -93,7 +93,7 @@ async def step_business(sf, settings, llm, keenable, bid: int, status: str, next
             return 0
         if not await scheduler.is_active(sf, settings, bid):  # no turn (preempted/blocked/waiting): no new Keenable request
             return 0
-        return int(await run_search(sf, settings, keenable, batch, now))
+        return int(await run_search(sf, settings, keenable, batch, now, llm))
     if status != "RUNNING" or (next_attempt and next_attempt > now):
         return 0
     if not await scheduler.is_active(sf, settings, bid):
@@ -130,13 +130,16 @@ async def start_next_batch(sf, settings: Settings, llm, bid: int, now: datetime)
     async with sf() as s, s.begin():  # idempotent: the unique index ignores queries already saved
         await query_service.save_queries(s, bid, prof.profile_hash, query_service.domain_queries(biz.normalized_domain, BusinessProfileModel.model_validate(prof.profile)), now, profile_id=prof.id)
     query = await _next_query(sf, bid, prof.profile_hash)
-    if query is None and total_q < settings.discovery_max_queries_per_profile:
+    if query is None and total_q < settings.discovery_max_queries_per_profile and await query_rotation.saturated(sf, settings, bid, prof.profile_hash):
+        log(logger, "DISCOVERY_SATURATED: last query batch under DISCOVERY_MIN_BATCH_YIELD, no new queries generated", business_id=bid)
+    elif query is None and total_q < settings.discovery_max_queries_per_profile:
         async with sf() as s:
             existing = [(r[0], r[1]) for r in (await s.execute(select(BusinessSearchQuery.normalized_query, BusinessSearchQuery.category)
                         .where(BusinessSearchQuery.business_id == bid, BusinessSearchQuery.profile_hash == prof.profile_hash))).all()]
         room = settings.discovery_max_queries_per_profile - total_q
         fresh = await query_rotation.generate_more(llm, BusinessProfileModel.model_validate(prof.profile), biz.normalized_domain,
-                                                   settings, existing, min(settings.discovery_more_queries_per_call, room))
+                                                   settings, existing, min(settings.discovery_more_queries_per_call, room),
+                                                   await query_rotation.type_stats(sf, bid))
         async with sf() as s, s.begin():
             await query_service.save_queries(s, bid, prof.profile_hash, fresh, now, profile_id=prof.id)  # fingerprint-deduplicated
         query = await _next_query(sf, bid, prof.profile_hash)
@@ -183,11 +186,15 @@ async def _reuse_after_cooldown(sf, settings: Settings, bid: int, profile_hash: 
 
 
 async def _next_query(sf, bid: int, profile_hash: str):
+    """Static type rank, adjusted by how each query type has performed for THIS business (unique verified referring domains)."""
     async with sf() as s:
-        return (await s.execute(select(BusinessSearchQuery).where(
+        rows = (await s.execute(select(BusinessSearchQuery).where(
             BusinessSearchQuery.business_id == bid, BusinessSearchQuery.profile_hash == profile_hash,
-            BusinessSearchQuery.status == "pending")
-            .order_by(BusinessSearchQuery.priority_rank, BusinessSearchQuery.id).limit(1))).scalar_one_or_none()
+            BusinessSearchQuery.status == "pending").order_by(BusinessSearchQuery.priority_rank, BusinessSearchQuery.id))).scalars().all()
+    if len(rows) < 2:
+        return rows[0] if rows else None
+    stats = await query_rotation.type_stats(sf, bid)
+    return min(rows, key=lambda r: (r.priority_rank + query_rotation.rank_adjustment(stats, r.category), r.id))
 
 
 # ---------------- searching ----------------
@@ -196,7 +203,7 @@ def _backoff(settings: Settings, n: int) -> timedelta:
     return timedelta(minutes=min(settings.search_backoff_base_minutes * 2 ** max(n - 1, 0), settings.search_backoff_max_minutes))
 
 
-async def run_search(sf, settings: Settings, keenable: KeenableClient | None, batch: DiscoveryBatch, now: datetime) -> bool:
+async def run_search(sf, settings: Settings, keenable: KeenableClient | None, batch: DiscoveryBatch, now: datetime, llm: LLMClient | None = None) -> bool:
     if keenable is None:
         return False
     async with sf() as s, s.begin():  # atomic claim: only one worker searches a batch
@@ -207,8 +214,11 @@ async def run_search(sf, settings: Settings, keenable: KeenableClient | None, ba
             return False
         q = await s.get(BusinessSearchQuery, batch.query_id)
         biz = await s.get(Business, batch.business_id)
-    try:
-        hits = await keenable.search(q.query, settings.discovery_results_per_query, exclude_domains=[biz.normalized_domain])
+        prow = await s.get(BusinessProfile, batch.profile_id) if batch.profile_id else None
+    prof = BusinessProfileModel.model_validate(prow.profile) if prow else BusinessProfileModel(domain=biz.normalized_domain)
+    try:  # q.query stays the original; only what is sent is adapted to what Keenable honours (see query_service.format_query)
+        hits = await keenable.search(query_service.format_query(q.query, settings), settings.discovery_results_per_query,
+                                     exclude_domains=[biz.normalized_domain])
     except (ProviderAuthError, ProviderBalanceError) as e:  # needs a human: stop the loop, keep everything else intact
         await _release(sf, batch, q, now)
         async with sf() as s, s.begin():
@@ -234,6 +244,8 @@ async def run_search(sf, settings: Settings, keenable: KeenableClient | None, ba
     from app.services.crawl_service import url_rejection
     aliases = {d for (d,) in (await _aliases(sf, biz.id))} | {biz.normalized_domain}
     seen_keys: set[str] = set()
+    cands: list = []  # Stage A survivors: (hit, queue item)
+    base = query_rotation.CRAWL_PRIORITY.get(q.category, 40) - (query_rotation.REDISCOVERY_PENALTY if q.is_rediscovery else 0)
     for h in hits:
         if reg_domain_of_url(h.url) in aliases:
             rejected.append({"url": h.url, "reason": "own_domain"})
@@ -246,16 +258,34 @@ async def run_search(sf, settings: Settings, keenable: KeenableClient | None, ba
             rejected.append({"url": h.url, "reason": "duplicate_in_results"})
             continue
         seen_keys.add(key)
-        pri = query_rotation.CRAWL_PRIORITY.get(q.category, 40) - (query_rotation.REDISCOVERY_PENALTY if q.is_rediscovery else 0)
-        it = make_item(h.url, provider="keenable", priority=max(pri, 5), depth=0, source_ref=f"q:{q.id}", query_id=q.id,
+        it = make_item(h.url, provider="keenable", priority=max(base, 5), depth=0, source_ref=f"q:{q.id}", query_id=q.id,
                        title=h.title, snippet=h.snippet, published_at=parse_date(h.published_at, now), batch_id=batch.id)
         if it:
+            cands.append((h, it))
+    if cands:  # already crawled (or definitively failed) for this business: nothing to gain from queueing it again
+        async with sf() as s:
+            done = {r[0] for r in (await s.execute(text(
+                "SELECT canonical_url FROM crawl_queue WHERE business_id = :b AND canonical_url = ANY(:k) "
+                "AND status IN ('completed','failed','skipped','blocked')"), {"b": biz.id, "k": [it.canonical_url for _, it in cands]})).all()}
+        rejected += [{"url": h.url, "reason": "already_processed"} for h, it in cands if it.canonical_url in done]
+        items += [it for _, it in cands if it.canonical_url in done]  # never re-crawled: enqueue only records this query's attribution
+        cands = [(h, it) for h, it in cands if it.canonical_url not in done]
+    relevant = 0
+    if cands:  # Stage B: deterministic scoring, the LLM only for what the rules cannot settle
+        labels = await result_filter.classify_all([h for h, _ in cands], q.category, prof, biz.normalized_domain, llm, settings)
+        for (h, it), label in zip(cands, labels):
+            if label == result_filter.IRRELEVANT:
+                rejected.append({"url": h.url, "reason": "irrelevant"})
+                continue
+            it.priority = max(it.priority + result_filter.PRIORITY_DELTA[label], 5)
+            relevant += label != result_filter.UNCERTAIN
             items.append(it)
     distinct = len({i.canonical_url for i in items})
     async with sf() as s, s.begin():
         new_pages, new_rows = await queue.enqueue(s, biz.id, items, now, settings)
         await s.execute(update(BusinessSearchQuery).where(BusinessSearchQuery.id == q.id).values(
-            status="done", attempts=q.attempts + 1, results_count=len(hits), new_urls_count=new_pages, error_code=None, executed_at=now))
+            status="done", attempts=q.attempts + 1, results_count=len(hits), new_urls_count=new_pages, relevant_count=relevant,
+            error_code=None, executed_at=now))
         nothing = new_rows == 0
         await s.execute(update(DiscoveryBatch).where(DiscoveryBatch.id == batch.id).values(
             status="COMPLETED" if nothing else "CRAWLING", results_received=len(hits), rejected=rejected, duplicate_urls=max(distinct - new_pages, 0),

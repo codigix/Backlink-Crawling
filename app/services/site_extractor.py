@@ -21,9 +21,13 @@ logger = logging.getLogger(__name__)
 # path/anchor hint -> weight. Highest-scoring pages are inspected first.
 PAGE_HINTS = {"about": 10, "service": 10, "what-we-do": 8, "solution": 9, "product": 9, "industr": 8, "sector": 6,
               "case-stud": 7, "case_stud": 7, "portfolio": 5, "work": 4, "expertise": 6, "capabilit": 6, "offering": 6,
-              "company": 4, "who-we-are": 6, "team": 2, "technolog": 4, "pricing": 2}
+              "company": 4, "who-we-are": 6, "team": 4, "leadership": 4, "technolog": 4, "pricing": 2,
+              "blog": 6, "news": 4, "article": 4, "insight": 4, "contact": 5}
 _SCHEMA_TYPES = {"organization", "localbusiness", "corporation", "service", "product", "website", "professionalservice",
                  "softwareapplication", "offer", "itemlist"}
+SOCIAL_HOSTS = ("linkedin.com", "twitter.com", "x.com", "facebook.com", "instagram.com", "youtube.com", "medium.com",
+                "github.com", "tumblr.com", "pinterest.com", "reddit.com", "quora.com", "crunchbase.com")
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _NOISE = ("script", "style", "noscript", "nav", "footer", "header", "aside", "form", "iframe", "svg", "template")
 
 
@@ -39,6 +43,9 @@ class PageInfo:
     h3: list[str] = field(default_factory=list)
     text: str = ""
     schema_org: list[dict] = field(default_factory=list)
+    social_links: list[str] = field(default_factory=list)  # profile URLs the page itself links to
+    emails: list[str] = field(default_factory=list)
+    phones: list[str] = field(default_factory=list)
 
 
 class SiteUnreachable(Exception):
@@ -52,7 +59,7 @@ def _clip(t: str | None, n: int) -> str | None:
 
 def _schema_compact(obj: dict) -> dict:
     out: dict = {"type": obj.get("@type")}
-    for k in ("name", "description", "serviceType", "areaServed", "category", "slogan", "legalName", "alternateName"):
+    for k in ("name", "description", "serviceType", "areaServed", "category", "slogan", "legalName", "alternateName", "telephone", "email"):
         v = obj.get(k)
         if isinstance(v, (str, int)):
             out[k] = str(v)[:300]
@@ -62,7 +69,7 @@ def _schema_compact(obj: dict) -> dict:
             out[k] = str(v["name"])[:100]
     addr = obj.get("address")
     if isinstance(addr, dict):
-        out["address"] = {k: str(addr[k])[:80] for k in ("addressLocality", "addressRegion", "addressCountry") if addr.get(k)}
+        out["address"] = {k: str(addr[k])[:80] for k in ("streetAddress", "addressLocality", "addressRegion", "postalCode", "addressCountry") if addr.get(k)}
     return {k: v for k, v in out.items() if v}
 
 
@@ -94,6 +101,19 @@ def parse_page(html: str, url: str, max_text: int = 3500) -> PageInfo:
             ts = {str(x).lower() for x in (t if isinstance(t, list) else [t])}
             if ts & _SCHEMA_TYPES and len(info.schema_org) < 8:
                 info.schema_org.append(_schema_compact(obj))
+    for a in soup.find_all("a", href=True):  # before the noise strip: contact details and social links live in header/footer
+        href = a["href"].strip()
+        low = href.lower()
+        if low.startswith("mailto:") and len(info.emails) < 5:
+            if (m := _EMAIL.search(href[7:])) and m.group(0).lower() not in info.emails:
+                info.emails.append(m.group(0).lower())
+        elif low.startswith("tel:") and len(info.phones) < 5:
+            if (t := href[4:].strip()[:30]) and t not in info.phones:
+                info.phones.append(t)
+        elif low.startswith("http") and len(info.social_links) < 12:
+            host = (urlsplit(href).hostname or "").removeprefix("www.")
+            if any(host == h or host.endswith("." + h) for h in SOCIAL_HOSTS) and href not in info.social_links:
+                info.social_links.append(href[:200])
     for name, n, cap in (("h1", 5, 150), ("h2", 12, 150), ("h3", 15, 120)):
         seen = []
         for h in soup.find_all(name):

@@ -1,7 +1,8 @@
+import time
 from collections.abc import AsyncIterator
 from typing import Annotated
 
-from fastapi import Depends, Query, Request
+from fastapi import Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
@@ -20,8 +21,11 @@ def get_session_factory(request: Request):
     return request.app.state.session_factory
 
 
-async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
+async def get_session(request: Request, response: Response) -> AsyncIterator[AsyncSession]:
     async with request.app.state.session_factory() as session:
+        t = time.perf_counter()
+        await session.connection()  # check a connection out now so the pool wait is measured (every route uses the DB anyway)
+        response.headers["Server-Timing"] = f"pool;dur={(time.perf_counter() - t) * 1000:.2f}"
         yield session
 
 

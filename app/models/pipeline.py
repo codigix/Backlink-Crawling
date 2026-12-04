@@ -48,6 +48,7 @@ class BusinessSearchQuery(Base):
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     results_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     new_urls_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    relevant_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # results classified relevant (not irrelevant/uncertain)
     error_code: Mapped[str | None] = mapped_column(String(32))
     executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))

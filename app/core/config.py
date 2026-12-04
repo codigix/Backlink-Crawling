@@ -46,12 +46,17 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 8000
 
     # --- discovery (profile -> queries -> Keenable) ---
-    discovery_max_search_queries: int = Field(15, validation_alias="DISCOVERY_MAX_SEARCH_QUERIES")
+    discovery_max_search_queries: int = Field(10, validation_alias="DISCOVERY_MAX_SEARCH_QUERIES")  # first LLM batch
     discovery_max_pages_to_extract: int = Field(8, validation_alias="DISCOVERY_MAX_PAGES_TO_EXTRACT")
     discovery_search_refresh_days: int = Field(30, validation_alias="DISCOVERY_SEARCH_REFRESH_DAYS")
     discovery_results_per_query: int = Field(50, validation_alias="DISCOVERY_RESULTS_PER_QUERY")  # results per batch
-    discovery_max_queries_per_profile: int = Field(60, validation_alias="DISCOVERY_MAX_QUERIES_PER_PROFILE")
-    discovery_more_queries_per_call: int = Field(8, validation_alias="DISCOVERY_MORE_QUERIES_PER_CALL")
+    discovery_max_queries_per_profile: int = Field(30, validation_alias="DISCOVERY_MAX_QUERIES_PER_PROFILE")  # hard cap per business/profile
+    discovery_more_queries_per_call: int = Field(10, validation_alias="DISCOVERY_MORE_QUERIES_PER_CALL")  # follow-up batch size
+    discovery_min_batch_yield: int = Field(3, validation_alias="DISCOVERY_MIN_BATCH_YIELD")  # new candidates a finished batch must yield to justify the next one
+    discovery_llm_classify_max: int = Field(20, validation_alias="DISCOVERY_LLM_CLASSIFY_MAX")  # ambiguous results sent to the LLM per search (0 = never)
+    # Observed with scripts/keenable_probe.py (2026-12-04): site:/-site: are honoured, "quoted phrases" are NOT enforced (semantic search).
+    keenable_site_operator: bool = Field(True, validation_alias="KEENABLE_SITE_OPERATOR")
+    keenable_quotes_enforced: bool = Field(False, validation_alias="KEENABLE_QUOTES_ENFORCED")
     discovery_max_empty_batches: int = Field(3, validation_alias="DISCOVERY_MAX_EMPTY_BATCHES")
     keenable_daily_request_limit: int = Field(200, validation_alias="KEENABLE_DAILY_REQUEST_LIMIT")
     search_backoff_base_minutes: int = Field(5, validation_alias="SEARCH_BACKOFF_BASE_MINUTES")

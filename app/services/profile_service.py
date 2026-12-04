@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from datetime import datetime
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import func, select, update
@@ -59,12 +60,27 @@ class BusinessProfileModel(BaseModel):
     primary_keywords: list[str] = Field(default_factory=list)
     secondary_keywords: list[str] = Field(default_factory=list)
     related_industry_keywords: list[str] = Field(default_factory=list)
-    evidence: list[Evidence] = Field(default_factory=list)
+    evidence: list[Evidence] = Field(default_factory=list)  # = the profile's source_evidence: claim + source URL + exact quote
     confidence: float = 0.0
+    # Added for query generation. Only ever filled from text found on the site (see ground_profile / add_site_facts).
+    domain_variants: list[str] = Field(default_factory=list)
+    people: list[str] = Field(default_factory=list)
+    social_handles: list[str] = Field(default_factory=list)
+    known_content_titles: list[str] = Field(default_factory=list)
+    partners_and_clients: list[str] = Field(default_factory=list)
+    alternative_descriptions: list[str] = Field(default_factory=list)
+    contact_info: dict = Field(default_factory=lambda: {"phone": [], "email": [], "address": []})
+    uncertain_fields: list[dict] = Field(default_factory=list)  # model claims the pages do not back up: never used for queries
 
     @field_validator("*", mode="before")
     @classmethod
     def _coerce(cls, v, info):
+        if info.field_name == "contact_info":
+            v = v if isinstance(v, dict) else {}
+            return {k: list(dict.fromkeys(" ".join(str(x).split())[:200] for x in (v.get(k) or []) if str(x).strip()))[:5]
+                    for k in ("phone", "email", "address")}
+        if info.field_name == "uncertain_fields":
+            return [e for e in (v or []) if isinstance(e, dict)][:40]
         if info.field_name == "evidence":
             return [e for e in (v or []) if isinstance(e, dict)][:40]
         if info.field_name == "confidence":
@@ -85,7 +101,7 @@ class BusinessProfileModel(BaseModel):
 
 _HASH_FIELDS = ("business_name", "business_type", "primary_industry", "secondary_industries", "services", "products",
                 "target_audiences", "target_locations", "brand_names", "competitor_categories", "primary_keywords",
-                "secondary_keywords", "related_industry_keywords")
+                "secondary_keywords", "related_industry_keywords", "people", "known_content_titles", "partners_and_clients")
 
 
 def profile_hash(p: BusinessProfileModel) -> str:
@@ -110,11 +126,14 @@ Build a business profile from these pages.
 Return JSON with exactly these keys: domain, business_name, business_type, primary_industry, secondary_industries[], \
 services[], products[], target_audiences[], target_locations[], business_description, brand_names[], \
 competitor_categories[], primary_keywords[], secondary_keywords[], related_industry_keywords[], \
+people[] (founders, team members, article authors), known_content_titles[] (titles of articles/blog posts/case studies), \
+partners_and_clients[], alternative_descriptions[] (how the business describes itself elsewhere on the site), \
 evidence[] (objects {{"claim": ..., "url": <page url>, "quote": <short EXACT quote copied from that page>}}), \
 confidence (0-1).
 Rules: keep every list short (at most 12 items, evidence at most 10 items); list only services/industries/products the pages support, each important one needs an evidence item; \
 brand_names includes spelling variants of the business name; keywords are phrases people would search; \
-leave a list empty instead of guessing; target_locations only if stated."""
+leave a list empty instead of guessing; target_locations only if stated; people, known_content_titles and \
+partners_and_clients must be copied EXACTLY as written on the pages (never invented, never completed from memory)."""
 
 
 def _norm(t: str) -> str:
@@ -136,6 +155,58 @@ def verify_evidence(p: BusinessProfileModel, pages: list[PageInfo]) -> BusinessP
     return p
 
 
+def ground_profile(p: BusinessProfileModel, pages: list[PageInfo]) -> BusinessProfileModel:
+    """Names, titles and partners that do not literally occur in the fetched pages are removed from the usable lists and
+    recorded in uncertain_fields, so no search query is ever built on something the model may have made up."""
+    corpus = " ".join(_norm(" ".join([pg.title or "", pg.meta_description or "", *pg.h1, *pg.h2, *pg.h3, pg.text])) for pg in pages)
+    for f in ("people", "known_content_titles", "partners_and_clients"):
+        kept = []
+        for v in getattr(p, f):
+            if len(_norm(v)) >= 3 and _norm(v) in corpus:
+                kept.append(v)
+            else:
+                p.uncertain_fields.append({"field": f, "value": v, "reason": "not found in the fetched pages"})
+        setattr(p, f, kept)
+    p.uncertain_fields = p.uncertain_fields[:40]
+    return p
+
+
+def add_site_facts(p: BusinessProfileModel, domain: str, pages: list[PageInfo]) -> BusinessProfileModel:
+    """Facts read straight from page markup (not from the model): domain variants, contact details, social profiles.
+    Each one gets a source-URL evidence entry."""
+    label = domain.split(".")[0]
+    p.domain_variants = list(dict.fromkeys([domain, f"www.{domain}", label, label.replace("-", "")]))
+    contact: dict[str, list[str]] = {"phone": [], "email": [], "address": []}
+    social: list[str] = []
+    ev: list[Evidence] = []
+
+    def add(kind, value, url, claim):
+        bucket = contact[kind] if kind in contact else social
+        if value and value not in bucket and len(bucket) < 5 + 7 * (kind not in contact):
+            bucket.append(value)
+            ev.append(Evidence(claim=claim, url=url, quote=value[:200]))
+
+    for pg in pages:
+        for e in pg.emails:
+            add("email", e, pg.url, "contact email")
+        for t in pg.phones:
+            add("phone", t, pg.url, "contact phone")
+        for link in pg.social_links:
+            u = urlsplit(link)
+            handle = f"{(u.hostname or '').removeprefix('www.')}{u.path.rstrip('/')}"
+            add("social", handle, pg.url, "social profile")
+        for o in pg.schema_org:
+            add("email", o.get("email"), pg.url, "contact email (schema.org)")
+            add("phone", o.get("telephone"), pg.url, "contact phone (schema.org)")
+            a = o.get("address")
+            if isinstance(a, dict):
+                add("address", ", ".join(a[k] for k in ("streetAddress", "addressLocality", "addressRegion", "postalCode", "addressCountry") if a.get(k)),
+                    pg.url, "address (schema.org)")
+    p.contact_info, p.social_handles = contact, social
+    p.evidence = [*p.evidence, *ev][:60]
+    return p
+
+
 async def llm_profile(llm: LLMClient, domain: str, pages: list[PageInfo], settings: Settings) -> BusinessProfileModel:
     """Two attempts: the second tells the model what was wrong with its first answer."""
     user = USER_TEMPLATE.format(domain=domain, pages=render_for_llm(pages, settings.discovery_max_content_chars))
@@ -148,7 +219,7 @@ async def llm_profile(llm: LLMClient, domain: str, pages: list[PageInfo], settin
             if not (prof.business_name or prof.services or prof.products):
                 raise ValueError("profile has no business name, services or products")
             prof.domain = domain
-            return verify_evidence(prof, pages)
+            return ground_profile(verify_evidence(prof, pages), pages)
         except (LLMError, ValidationError, ValueError) as e:
             last = e
             log(logger, "llm profile attempt failed", level=logging.WARNING, attempt=attempt + 1, error=str(e)[:200])
@@ -207,10 +278,10 @@ async def build_profile(llm: LLMClient | None, domain: str, pages: list[PageInfo
     """-> (profile, source 'llm'|'fallback', model name). Falls back on ANY LLM failure."""
     if llm is not None:
         try:
-            return await llm_profile(llm, domain, pages, settings), "llm", llm.model
+            return add_site_facts(await llm_profile(llm, domain, pages, settings), domain, pages), "llm", llm.model
         except LLMError as e:
             log(logger, "llm unavailable, using fallback profile", level=logging.WARNING, error=str(e)[:200])
-    return fallback_profile(domain, pages, settings), "fallback", None
+    return add_site_facts(fallback_profile(domain, pages, settings), domain, pages), "fallback", None
 
 
 async def save_profile(s: AsyncSession, business_id: int, prof: BusinessProfileModel, source: str, model: str | None,
