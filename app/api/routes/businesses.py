@@ -10,6 +10,7 @@ from app.api.deps import Page, PageSize, Session
 from app.core.config import Settings
 from app.models import Business
 from app.schemas.business import BusinessOut, Pagination
+from app.repositories import backlink_repository
 from app.repositories import business_repository as biz_repo
 from app.services import backlink_service
 from app.services.sync_service import utcnow
@@ -50,10 +51,11 @@ async def delete_business(target_domain: str, settings: Annotated[Settings, Depe
                           sf=Depends(get_session_factory)):
     async with sf() as s, s.begin():
         b = await backlink_service.resolve_business(s, target_domain)  # 422 invalid / 404 unknown
+        total_links = (await backlink_repository.link_counts(s, b.id))["total_link_count"]
         gone = await biz_repo.delete_if_idle(s, b.id, utcnow(), timedelta(minutes=settings.sync_lock_timeout_minutes))
     if gone is None:
         raise HTTPException(409, "A sync is running for this business. Try again when it finishes.")
-    return DeleteResponse(deleted=gone.normalized_domain, backlinks_deleted=gone.backlink_count,
+    return DeleteResponse(deleted=gone.normalized_domain, backlinks_deleted=total_links,
                           referring_domains_deleted=gone.referring_domain_count,
                           message="Business and all related data deleted.")
 

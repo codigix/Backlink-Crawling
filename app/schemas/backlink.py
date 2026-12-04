@@ -34,5 +34,9 @@ class BacklinkOut(BaseModel):
 
 class BacklinkPage(BaseModel):
     target_domain: str
-    pagination: Pagination
+    pagination: Pagination  # total = every stored link (what items pages through)
+    backlink_count: int = 0  # editorial: CONTENT/UNKNOWN placement, not sitewide
+    total_link_count: int = 0
+    sitewide_count: int = 0  # sitewide + header/footer/navigation/sidebar template links
+    unclassified_count: int = 0  # placement not known yet
     items: list[BacklinkOut]

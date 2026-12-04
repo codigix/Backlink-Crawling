@@ -110,13 +110,23 @@ def template_queries(p: BusinessProfileModel, domain: str) -> list[dict]:
     return sorted(grounded_templates(p, domain) + q, key=lambda x: CATEGORY_RANK.get(x["category"], 90))
 
 
+MAX_DOMAIN_QUERIES = 4
+
+
 def domain_queries(domain: str, p: BusinessProfileModel | None = None, max_keywords: int = 5) -> list[tuple[str, str]]:
-    """Searches for the site's own domain: pages that link to or cite it contain the domain text. Each keyword the LLM
-    extracted from the site is paired with the domain as suffix ("seo agency codigix.co") and prefix ("codigix.co seo agency")."""
-    out = [(domain, "domain"), (f"www.{domain}", "domain")]
+    """Searches for the site's own domain: pages that link to or cite it contain the domain text. The bare domain plus
+    one "<keyword> <domain>" per extracted keyword, at most MAX_DOMAIN_QUERIES in all. No www. variant and no reversed
+    order: the search engine treats them as the same query and they returned 60-70% identical pages."""
+    out = [(domain, "domain")]
     kws = list(dict.fromkeys((p.services[:max_keywords] + p.primary_keywords[:max_keywords]) if p else []))[:max_keywords]
+    seen = {normalize_query(domain)}
     for k in kws:
-        out += [(f"{k} {domain}", "domain"), (f"{domain} {k}", "domain")]
+        q = f"{k} {domain}"
+        if len(out) >= MAX_DOMAIN_QUERIES:
+            break
+        if normalize_query(q) not in seen:
+            seen.add(normalize_query(q))
+            out.append((q, "domain"))
     return out
 
 

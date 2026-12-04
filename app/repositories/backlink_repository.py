@@ -81,6 +81,20 @@ async def upsert_provider_domains(s: AsyncSession, business_id: int, domains: li
             }))
 
 
+# Editorial = a link a person put in the page's content: placement CONTENT/UNKNOWN and not repeated site-wide. NULL placement
+# (never classified by a crawl) is reported as unclassified, not counted. HEADER/FOOTER/NAVIGATION/SIDEBAR and sitewide are template links.
+EDITORIAL_SQL = "placement IN ('CONTENT','UNKNOWN') AND NOT is_sitewide"
+TEMPLATE_SQL = "(is_sitewide OR placement IN ('HEADER','FOOTER','NAVIGATION','SIDEBAR'))"
+
+
+async def link_counts(s: AsyncSession, business_id: int) -> dict[str, int]:
+    """One pass over the business's links: editorial (= businesses.backlink_count), total, template/sitewide, unclassified."""
+    r = (await s.execute(text(f"""SELECT count(*) FILTER (WHERE {EDITORIAL_SQL}) AS backlink_count, count(*) AS total_link_count,
+        count(*) FILTER (WHERE {TEMPLATE_SQL}) AS sitewide_count, count(*) FILTER (WHERE placement IS NULL) AS unclassified_count
+        FROM backlink_records WHERE business_id = :b"""), {"b": business_id})).one()
+    return dict(r._mapping)
+
+
 async def refresh_aggregates(s: AsyncSession, business_id: int, now: datetime) -> None:
     """Rebuild derived read models from stored links: referring-domain counts and the
     per-business counters that paginated reads use as totals."""
@@ -95,9 +109,9 @@ async def refresh_aggregates(s: AsyncSession, business_id: int, now: datetime) -
             first_seen = LEAST(referring_domains.first_seen, EXCLUDED.first_seen),
             last_seen = GREATEST(referring_domains.last_seen, EXCLUDED.last_seen), updated_at = :now
     """), {"b": business_id, "now": now})
-    await s.execute(text("""
+    await s.execute(text(f"""
         UPDATE businesses SET
-            backlink_count = (SELECT count(*) FROM backlink_records WHERE business_id = :b),
+            backlink_count = (SELECT count(*) FROM backlink_records WHERE business_id = :b AND {EDITORIAL_SQL}),
             referring_domain_count = (SELECT count(*) FROM referring_domains WHERE business_id = :b)
         WHERE id = :b
     """), {"b": business_id})

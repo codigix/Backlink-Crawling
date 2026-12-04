@@ -109,8 +109,10 @@ async def test_counters_match_tables_after_refresh(make_client, sf):
     await age_business(sf)
     await c.post("/discovery/onboard", json={"url": "codigix.co"})
     row = (await scalar(sf, "select backlink_count from businesses"), await scalar(sf, "select referring_domain_count from businesses"))
-    assert row == (await scalar(sf, "select count(*) from backlink_records"),
-                   await scalar(sf, "select count(*) from referring_domains")) == (8, 5)
+    # provider rows carry no placement: unclassified, so not in the editorial backlink_count (see test_backlink_counting)
+    assert row == (await scalar(sf, "select count(*) from backlink_records where placement in ('CONTENT','UNKNOWN') and not is_sitewide"),
+                   await scalar(sf, "select count(*) from referring_domains")) == (0, 5)
+    assert await scalar(sf, "select count(*) from backlink_records") == 8
 
 
 async def test_list_businesses_counts_and_paginates(make_client):

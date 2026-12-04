@@ -228,4 +228,4 @@ def test_domain_queries_pair_keywords_with_domain_as_prefix_and_suffix(monkeypat
     from tests.test_discovery import model
     qs = [q for q, c in domain_queries("codigix.co", model()) if c == "domain"]
     kw = model().services[0]
-    assert "codigix.co" in qs and f"{kw} codigix.co" in qs and f"codigix.co {kw}" in qs
+    assert "codigix.co" in qs and f"{kw} codigix.co" in qs and f"codigix.co {kw}" not in qs and len(qs) <= 4  # one form per keyword, capped

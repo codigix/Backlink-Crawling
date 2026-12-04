@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.models import BusinessProfile, PipelineRun, PipelineState
+from app.repositories import backlink_repository
 from app.repositories import business_repository as biz_repo
 from app.schemas.business import Pagination
 from app.schemas.pipeline import (BatchOut, BatchPage, ControlResponse, JobOut, JobPage, PipelineStatus, ProfileSummary,
@@ -129,7 +130,7 @@ async def status(s: AsyncSession, raw: str) -> PipelineStatus:
         batch_budget_reached=bool(cur and cur.budget_reached_at), lifetime_pages=lifetime, lifetime_queries_executed=executed,
         pending_queries=pending_q,
         profile=summary, search_queries=await _counts(s, "business_search_queries", "status", b.id),
-        discovered_urls=discovered, crawl_queue=await _counts(s, "crawl_queue", "status", b.id), backlinks_total=b.backlink_count,
+        discovered_urls=discovered, crawl_queue=await _counts(s, "crawl_queue", "status", b.id), backlinks_total=(await backlink_repository.link_counts(s, b.id))["total_link_count"],
         backlinks_by_status=await _counts(s, "backlink_records", "status", b.id),
         new_unique_records_inserted_by_crawler=int(inserted), last_activity_at=last, active_jobs=active)
 

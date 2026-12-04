@@ -185,6 +185,9 @@ async def _reuse_after_cooldown(sf, settings: Settings, bid: int, profile_hash: 
     return await _next_query(sf, bid, profile_hash), None
 
 
+MAX_CONSECUTIVE_DOMAIN_BATCHES = 2  # then another category gets a turn
+
+
 async def _next_query(sf, bid: int, profile_hash: str):
     """Static type rank, adjusted by how each query type has performed for THIS business (unique verified referring domains)."""
     async with sf() as s:
@@ -193,6 +196,12 @@ async def _next_query(sf, bid: int, profile_hash: str):
             BusinessSearchQuery.status == "pending").order_by(BusinessSearchQuery.priority_rank, BusinessSearchQuery.id))).scalars().all()
     if len(rows) < 2:
         return rows[0] if rows else None
+    async with sf() as s:  # restart-safe: the rotation is derived from the batch history, not from memory
+        last = (await s.execute(text("SELECT q.category FROM discovery_batches b JOIN business_search_queries q ON q.id = b.query_id "
+                                     "WHERE b.business_id = :b ORDER BY b.batch_number DESC LIMIT :n"),
+                                {"b": bid, "n": MAX_CONSECUTIVE_DOMAIN_BATCHES})).scalars().all()
+    if len(last) == MAX_CONSECUTIVE_DOMAIN_BATCHES and all(c == "domain" for c in last) and any(r.category != "domain" for r in rows):
+        rows = [r for r in rows if r.category != "domain"]  # domain had its turns; it is eligible again after the next other batch
     stats = await query_rotation.type_stats(sf, bid)
     return min(rows, key=lambda r: (r.priority_rank + query_rotation.rank_adjustment(stats, r.category), r.id))
 

@@ -5,6 +5,7 @@ from app.core.config import Settings
 from app.core.logging import log
 from app.integrations.base import BacklinkProvider
 from app.models import Business
+from app.repositories import backlink_repository
 from app.repositories import business_repository as biz_repo
 from app.schemas.business import BusinessOut
 from app.schemas.sync import OnboardResponse
@@ -22,8 +23,9 @@ async def _response(sf: SessionFactory, status: str, served_from: str, message: 
     """Always re-reads the business so the response reflects what is committed."""
     async with sf() as s:
         b = await s.get(Business, business_id)
+        total = (await backlink_repository.link_counts(s, business_id))["total_link_count"]  # provider rows have no placement: report what was stored
     return OnboardResponse(status=status, served_from=served_from, message=message, business=BusinessOut.model_validate(b),
-                           backlink_count=b.backlink_count, referring_domain_count=b.referring_domain_count, sync=sync)
+                           backlink_count=total, referring_domain_count=b.referring_domain_count, sync=sync)
 
 
 async def onboard(sf: SessionFactory, settings: Settings, providers: list[BacklinkProvider], raw_url: str) -> OnboardResponse:

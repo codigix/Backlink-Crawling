@@ -18,7 +18,9 @@ LOCK = 7_001_001  # pg_advisory_xact_lock key: serialises allocation decisions a
 
 # Does the business have anything the pipeline could do right now? (idle businesses must not hold capacity)
 HAS_WORK = """(
-  EXISTS (SELECT 1 FROM crawl_queue q WHERE q.business_id = {b} AND ((q.status IN ('pending','retry_wait') AND q.next_crawl_at <= :now)
+  EXISTS (SELECT 1 FROM crawl_queue q WHERE q.business_id = {b} AND ((q.status IN ('pending','retry_wait') AND q.next_crawl_at <= :now
+                                                                    AND NOT EXISTS (SELECT 1 FROM domain_throttle th WHERE th.domain = q.referring_domain  -- same 429 filter as lease():
+                                                                                    AND th.blocked_until > :now))  -- throttled rows are not claimable work
                                                                    OR q.status IN ('leased','running')))
   OR EXISTS (SELECT 1 FROM pipeline_runs r WHERE r.business_id = {b} AND ((r.status = 'queued' AND r.run_after <= :now) OR r.status = 'running'))
   OR EXISTS (SELECT 1 FROM discovery_batches d JOIN pipeline_states p ON p.business_id = d.business_id  -- an unrun search needs a runnable loop (not ERROR / backoff);
@@ -26,7 +28,11 @@ HAS_WORK = """(
                AND (p.next_attempt_at IS NULL OR p.next_attempt_at <= :now))
   OR (CAST(:keen_ok AS boolean)  -- starting the next search needs Keenable daily budget; without it a business must not sit on a seat
       AND EXISTS (SELECT 1 FROM pipeline_states p WHERE p.business_id = {b} AND p.status IN ('RUNNING','EXHAUSTED')
-                                                    AND (p.next_attempt_at IS NULL OR p.next_attempt_at <= :now))))"""
+                                                    AND (p.next_attempt_at IS NULL OR p.next_attempt_at <= :now))
+      AND NOT EXISTS (SELECT 1 FROM discovery_batches d WHERE d.business_id = {b} AND d.status = 'CRAWLING'
+                      AND EXISTS (SELECT 1 FROM crawl_queue q WHERE q.batch_id = d.id
+                                  AND q.status IN ('pending','retry_wait','leased','running')))))"""
+# last clause: an open batch whose crawl rows are all waiting (throttle/backoff) blocks the next search anyway; a finished one still needs completing
 
 BLOCKED = """EXISTS (SELECT 1 FROM schedule_blocks k WHERE (k.slot_id IS NULL OR k.slot_id = {slot}) AND k.starts_at <= :now AND k.ends_at > :now)"""
 

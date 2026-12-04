@@ -78,8 +78,15 @@ class KeenableClient:
         if exclude_domains:
             payload["exclude_domains"] = exclude_domains
         body = await self._post("/v1/search", payload)
-        return [SearchHit(r.get("title") or "", r["url"], r.get("snippet") or None, r.get("published_at"), r.get("acquired_at"))
-                for r in body.get("results", []) if isinstance(r, dict) and r.get("url")]
+        if not isinstance(body, dict) or not isinstance(body.get("results"), list):  # {"results": []} is a valid empty search; anything else is not
+            raise ProviderError("keenable: invalid response shape")
+        hits = []
+        for r in body["results"]:  # one malformed entry is skipped, never fatal
+            if not isinstance(r, dict) or not isinstance(r.get("url"), str) or not r["url"].strip():
+                continue
+            txt = lambda k: r[k] if isinstance(r.get(k), str) else None  # noqa: E731
+            hits.append(SearchHit(txt("title") or "", r["url"].strip(), txt("snippet") or None, txt("published_at"), txt("acquired_at")))
+        return hits
 
     async def fetch(self, urls: list[str]) -> dict[str, str]:
         """url -> markdown content; pages that could not be read are omitted."""

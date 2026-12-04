@@ -144,7 +144,7 @@ async def test_sitewide_detection_and_referring_domain_dedupe(sf):
     assert await scalar(sf, "select count(*) from backlink_records where is_sitewide and sitewide_occurrences = 4") == 4
     assert await scalar(sf, "select count(*) from referring_domains") == 1  # one domain, not four
     assert await scalar(sf, "select backlinks_count from referring_domains where referring_domain = 'example.org'") == 4
-    assert await scalar(sf, "select backlink_count from businesses") == 4
+    assert await scalar(sf, "select backlink_count from businesses") == 0  # sitewide footer links are template links, not editorial backlinks
 
 
 async def test_new_outlinks_are_queued_once_with_depth_and_relevance(sf):

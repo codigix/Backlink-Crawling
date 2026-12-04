@@ -26,7 +26,8 @@ async def resolve_business(s: AsyncSession, target: str) -> Business:
 async def backlinks(s: AsyncSession, target: str, *, page: int, page_size: int) -> BacklinkPage:
     b = await resolve_business(s, target)
     rows = await bl_repo.list_backlinks(s, b.id, page_size, (page - 1) * page_size)
-    return BacklinkPage(target_domain=b.normalized_domain, pagination=Pagination.of(page, page_size, b.backlink_count),
+    c = await bl_repo.link_counts(s, b.id)
+    return BacklinkPage(target_domain=b.normalized_domain, pagination=Pagination.of(page, page_size, c["total_link_count"]), **c,
                         items=[BacklinkOut.model_validate(r) for r in rows])
 
 
