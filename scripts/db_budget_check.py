@@ -1,6 +1,6 @@
 """Read-only connection-budget audit. Exit 1 if the API's protected capacity can be consumed by other roles.
   python scripts/db_budget_check.py postgresql://user:pw@host:port/db [--api-role bf_api] [--api-need 30]
-Checks: sum of every non-API login role's limit (unlimited = max usable) must leave >= api-need slots; the API role's own limit
+Checks: sum of every non-API login role's limit (unlimited = max usable; superusers excluded, they use the reserved slots) must leave >= api-need slots; the API role's own limit
 must be >= api-need; the configured pools (env API_DB_POOL_SIZE etc., processes via --api-procs/--worker-procs) must fit their roles."""
 import argparse, asyncio, os, sys
 import asyncpg
@@ -16,7 +16,7 @@ async def main(a) -> int:
     non_api, ok = 0, True
     for r in roles:
         lim = r["rolconnlimit"]; eff = usable if lim < 0 else min(lim, usable)
-        if r["rolname"] != a.api_role: non_api += eff
+        if r["rolname"] != a.api_role and not r["rolsuper"]: non_api += eff  # superusers are not counted: they draw on the reserved slots
         print(f"  {r['rolname']:<14} limit={'UNLIMITED' if lim < 0 else lim:<9} super={r['rolsuper']!s:<5} now={r['now_conn']}")
     print(f"non-API worst case = {non_api}; slots left for API = {usable - non_api} (need {a.api_need})")
     if usable - non_api < a.api_need:

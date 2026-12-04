@@ -104,7 +104,8 @@ win over `.env`. Never commit `.env`.
 
 | Variable | Meaning |
 |---|---|
-| `BF_DATABASE_URL` | `postgresql+asyncpg://USER:PASSWORD@HOST:5432/backlink_finder`. This is the **only** variable the app reads for the database. A generic `DATABASE_URL` is deliberately ignored. |
+| `BF_DATABASE_URL` | `postgresql+asyncpg://USER:PASSWORD@HOST:5432/backlink_finder`. Migration role (`bf_migrate`), used by Alembic only. A generic `DATABASE_URL` is deliberately ignored. |
+| `API_DATABASE_URL` / `WORKER_DATABASE_URL` | Required. Roles `bf_api` / `bf_worker`. The API and worker exit with a clear error if missing, or if they point at `postgres` or the `BF_DATABASE_URL` role. Install monitoring functions once per DB: `psql -U postgres -d backlink_finder -f scripts/db_monitoring.sql`. |
 | `KEENABLE_API_KEY` (and `KEENABLE_API_KEY1`, `2`, ...) | Web search. Keys are tried in order; a key without credits is skipped for 10 minutes. |
 | `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `LLM_PROVIDER=anthropic` | Business profiling and query generation. Without a key a rule-based fallback profile is used. |
 | `API_BACKLINKS_KEY1`, `API_BACKLINKS_KEY2`, ... | APIBacklinks (paid per call). Used by `POST /discovery/onboard` and by competitor sync. |

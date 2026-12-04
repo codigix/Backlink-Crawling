@@ -27,8 +27,9 @@ class Settings(BaseSettings):
     # --- Connection budget. PostgreSQL max_connections is shared by EVERY process, so each process type gets its own bounded pool:
     #   total = api_processes * (api_pool + api_overflow) + worker_processes * (worker_pool + worker_overflow) + admin
     # Defaults: 2 API procs * 12 + 6 workers * 5 + 10 admin = 64 of 100. Hard caps per role: scripts/db_roles.sql.
-    api_database_url: str | None = Field(None, validation_alias="API_DATABASE_URL")  # e.g. role bf_api; None = database_url
-    worker_database_url: str | None = Field(None, validation_alias="WORKER_DATABASE_URL")  # e.g. role bf_worker; None = database_url
+    api_database_url: str | None = Field(None, validation_alias="API_DATABASE_URL")  # role bf_api; REQUIRED by the API engine (no fallback)
+    worker_database_url: str | None = Field(None, validation_alias="WORKER_DATABASE_URL")  # role bf_worker; REQUIRED by the worker engine (no fallback)
+    bf_strict_roles: bool = Field(False, validation_alias="BF_STRICT_ROLES")  # True: role URLs required even for local *test* databases
     api_db_pool_size: int = Field(8, validation_alias="API_DB_POOL_SIZE")
     api_db_max_overflow: int = Field(4, validation_alias="API_DB_MAX_OVERFLOW")
     api_db_pool_timeout: float = Field(10.0, validation_alias="API_DB_POOL_TIMEOUT")  # seconds a request waits for a connection before failing

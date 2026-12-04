@@ -57,6 +57,9 @@ async def sf():
         await c.execute(text("DROP SCHEMA public CASCADE"))  # rebuild so schema changes are always picked up
         await c.execute(text("CREATE SCHEMA public"))
         await c.run_sync(Base.metadata.create_all)
+        # monitoring functions are installed by a superuser script in real databases (not by Alembic): install the real thing here too
+        raw = await c.get_raw_connection()
+        await raw.driver_connection.execute(open("scripts/db_monitoring.sql", encoding="utf-8").read())
     yield async_sessionmaker(engine, expire_on_commit=False)
     await engine.dispose()
 

@@ -2,6 +2,7 @@
 NORMAL: everything runs.  HIGH: skip low-priority DB-heavy work (rediscovery, competitor sync, gap snapshots) and shrink the crawl batch.
 CRITICAL: also skip crawl dispatch this tick. Onboarding work (profile jobs, searches, coordinator) always runs: it is light and has priority.
 No retries and no extra workers: a throttled tick just returns idle and the loop sleeps WORKER_POLL_SECONDS, then looks again."""
+import logging
 import time
 from dataclasses import dataclass
 
@@ -9,13 +10,14 @@ from sqlalchemy import text
 
 from app.core.config import Settings
 
+logger = logging.getLogger(__name__)
 NORMAL, HIGH, CRITICAL = "normal", "high", "critical"
 
 
 @dataclass(frozen=True)
 class Stats:
     connections: int
-    max_connections: int  # usable: max_connections - superuser_reserved_connections
+    max_connections: int  # usable: max_connections - superuser_reserved_connections - reserved_connections
     lock_waiters: int  # sessions waiting on a lock
 
 
@@ -32,7 +34,8 @@ _cache: dict = {"t": 0.0, "level": NORMAL}
 
 
 async def level(sf, settings: Settings) -> str:
-    """Current pressure level. A failing probe never blocks the worker (returns NORMAL)."""
+    """Current pressure level, cluster-wide (all roles and databases) via bf_db_pressure_stats() (scripts/db_monitoring.sql).
+    A failing probe is NOT 'normal': it returns HIGH (background work throttled, onboarding and crawling of small batches continue) and logs."""
     if not settings.db_pressure_enabled:
         return NORMAL
     now = time.monotonic()
@@ -40,12 +43,10 @@ async def level(sf, settings: Settings) -> str:
         return _cache["level"]
     try:
         async with sf() as s:
-            r = (await s.execute(text("""
-                SELECT (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend'),
-                       current_setting('max_connections')::int - current_setting('superuser_reserved_connections')::int,
-                       (SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock')"""))).one()
+            r = (await s.execute(text("SELECT connections, usable_max_connections, lock_waiters FROM bf_db_pressure_stats()"))).one()
         lvl = classify(Stats(*r), settings)
-    except Exception:  # noqa: BLE001 - the probe must never take the worker down
-        lvl = NORMAL
+    except Exception as e:  # noqa: BLE001 - the probe must never take the worker down, but a blind probe must not read as healthy
+        lvl = HIGH
+        logger.error("db pressure probe failed, assuming HIGH: %s: %s", type(e).__name__, e)
     _cache.update(t=now, level=lvl)
     return lvl
