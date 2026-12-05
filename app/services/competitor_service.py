@@ -1,6 +1,9 @@
 """Competitor module: registration, removal and every read. Reads are PostgreSQL-only: this module imports no provider.
 Aggregation, filtering, sorting and pagination all happen in SQL; no backlink row set is ever aggregated in Python."""
 
+import base64
+import json
+
 from fastapi import HTTPException
 from sqlalchemy import text
 
@@ -165,18 +168,45 @@ _SAMPLE_KEYS = tuple(GapSample.model_fields)  # computed once: evaluating model_
 _AGG_COLS = gap_snapshot.AGG_COLS
 
 
-async def _single_competitor_page(s, b, own, cid: int, limit: int, offset: int):
+def _enc_cursor(**kw) -> str:
+    return base64.urlsafe_b64encode(json.dumps(kw, separators=(",", ":")).encode()).decode().rstrip("=")
+
+
+def _dec_cursor(raw: str, scope: str) -> dict:
+    """Opaque cursor -> dict; any malformed or foreign (other scope) cursor is a 422, never a 500 or a silent wrong page."""
+    try:
+        c = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+        if c["s"] != scope or not isinstance(c["o"], int) or not isinstance(c["t"], int) or c["o"] < 0 or c["t"] < 0:
+            raise ValueError
+        return c
+    except Exception:
+        raise HTTPException(422, "invalid cursor for this request: restart from the first page") from None
+
+
+async def _single_competitor_page(s, b, own, cid: int, limit: int, offset: int, cur: dict | None):
     """One competitor: nothing to aggregate, so read its summary in rank order through ix_crd_rank_c and stop after the page; the two
-    anti-joins are probed only for the rows scanned until `limit` survivors are found."""
+    anti-joins are probed only for the rows scanned until `limit` survivors are found. With a cursor the scan resumes AFTER the last
+    returned (backlinks_count, source_domain) instead of skipping `offset` rows, and the total is carried in the cursor (no count)."""
     p = {"b": b.id, "own": sorted(own), "c": cid}
+    seek, extra = "", {"off": offset}
+    if cur:
+        # `backlinks_count <= :bc` is the index range bound; the OR only trims the ties already returned
+        seek = ' AND crd.backlinks_count <= :bc AND (crd.backlinks_count < :bc OR crd.source_domain COLLATE "C" > :sd)'
+        extra = {"bc": cur["bc"], "sd": cur["sd"], "off": 0}
     rows = (await s.execute(text(f"""SELECT crd.source_domain, 1 AS competitors_count, ARRAY[crd.competitor_domain_id] AS competitor_ids,
             {", ".join("crd." + c for c in _AGG_COLS)}
-        FROM competitor_referring_domains crd WHERE crd.competitor_domain_id = :c AND {gap_snapshot.NOT_OWN}
-        ORDER BY crd.backlinks_count DESC, crd.source_domain COLLATE "C" LIMIT :lim OFFSET :off"""), {**p, "lim": limit, "off": offset})).mappings().all()
-    if 0 < len(rows) < limit:  # a short, non-empty page is the last one: the total is known without counting
-        return offset + len(rows), rows
-    total = (await s.execute(text(f"SELECT count(*) FROM competitor_referring_domains crd WHERE crd.competitor_domain_id = :c AND {gap_snapshot.NOT_OWN}"), p)).scalar_one()
-    return total, rows
+        FROM competitor_referring_domains crd WHERE crd.competitor_domain_id = :c AND {gap_snapshot.NOT_OWN}{seek}
+        ORDER BY crd.backlinks_count DESC, crd.source_domain COLLATE "C" LIMIT :lim OFFSET :off"""), {**p, **extra, "lim": limit + 1})).mappings().all()
+    more = len(rows) > limit
+    rows = rows[:limit]
+    if cur:
+        total = cur["t"]
+    elif rows and not more:  # a short, non-empty page is the last one: the total is known without counting
+        total = offset + len(rows)
+    else:
+        total = (await s.execute(text(f"SELECT count(*) FROM competitor_referring_domains crd WHERE crd.competitor_domain_id = :c AND {gap_snapshot.NOT_OWN}"), p)).scalar_one()
+    nxt = _enc_cursor(s=f"c{cid}", o=(cur["o"] if cur else offset) + len(rows), t=total, bc=rows[-1]["backlinks_count"], sd=rows[-1]["source_domain"]) if more else None
+    return total, rows, nxt
 
 
 def _snapshot_info(m) -> tuple[GapSnapshotInfo, str | None]:
@@ -192,12 +222,14 @@ def _snapshot_info(m) -> tuple[GapSnapshotInfo, str | None]:
     return info, ("this is the last completed snapshot; data changed since it was built and a rebuild is pending" if stale else None)
 
 
-async def backlink_gap(s, business_domain: str, *, competitor: str | None, limit: int, offset: int, samples: int = 5) -> GapPage:
+async def backlink_gap(s, business_domain: str, *, competitor: str | None, limit: int, offset: int, cursor: str | None = None, samples: int = 5) -> GapPage:
     """Referring domains that link to the business's competitor(s) but not to the business, most-shared first.
     `competitor` narrows the comparison to one competitor of this business (404 when it is not one).
     Order is total: competitors_count DESC, backlinks_count DESC, referring domain ascending (byte order).
     All-competitors scope reads the stored ranked snapshot and NEVER builds one (see gap_snapshot): it returns the last complete
     snapshot with freshness metadata, or a `pending` status when none exists yet. One-competitor scope reads the live summary."""
+    if cursor and offset:
+        raise HTTPException(422, "use either `cursor` or `offset`, not both")
     b, own = await _business_and_own(s, business_domain)
     comp_dom = norm(competitor) if competitor else None
     comps = (await s.execute(text("""SELECT cd.id, cd.normalized_domain, cd.sync_status, cd.initial_sync_completed_at, cd.last_successful_sync_at,
@@ -221,7 +253,9 @@ async def backlink_gap(s, business_domain: str, *, competitor: str | None, limit
         return empty
     if comp_dom:
         empty.snapshot = GapSnapshotInfo(status="live")
-        total, page_rows = await _single_competitor_page(s, b, own, comps[0].id, limit, offset)
+        cur = _dec_cursor(cursor, f"c{comps[0].id}") if cursor else None
+        offset = cur["o"] if cur else offset
+        total, page_rows, nxt = await _single_competitor_page(s, b, own, comps[0].id, limit, offset, cur)
     else:
         m = await gap_snapshot.meta(s, b.id)
         empty.snapshot, note = _snapshot_info(m)
@@ -233,9 +267,14 @@ async def backlink_gap(s, business_domain: str, *, competitor: str | None, limit
                 await s.commit()
             empty.data_complete = False
             return empty
+        cur = _dec_cursor(cursor, f"a{m.revision}") if cursor else None  # ranks are only meaningful within one snapshot revision
+        offset = cur["o"] if cur else offset
         total, page_rows = m.total_rows, await gap_snapshot.read_page(s, b.id, m.revision, limit, offset)
+        nxt = _enc_cursor(s=f"a{m.revision}", o=offset + limit, t=total) if offset + len(page_rows) < total else None
     if not page_rows:
         return empty.model_copy(update={"pagination": OffsetPagination.of(limit, offset, total, 0)})
+    page_pg = OffsetPagination.of(limit, offset, total, len(page_rows))
+    page_pg.next_cursor = nxt if page_pg.has_more else None
     names = {c.id: c.normalized_domain for c in comps}
     by_dom: dict[str, list[GapSample]] = {r["source_domain"]: [] for r in page_rows}
     if samples:  # ONE query for every domain on the page (no N+1): the newest `samples` links per domain
@@ -255,4 +294,4 @@ async def backlink_gap(s, business_domain: str, *, competitor: str | None, limit
     items = [GapItem(referring_domain=r["source_domain"], competitors_count=r["competitors_count"],
                      competitor_domains=sorted(names[i] for i in r["competitor_ids"] if i in names), samples=by_dom[r["source_domain"]],
                      **{k: r[k] for k in _AGG_COLS}) for r in page_rows]
-    return empty.model_copy(update={"pagination": OffsetPagination.of(limit, offset, total, len(items)), "items": items})
+    return empty.model_copy(update={"pagination": page_pg, "items": items})

@@ -546,7 +546,7 @@ async def test_gap_inputs_and_defaults(env):
     spec = (await c.get("/openapi.json")).json()["paths"]["/businesses/{business_domain}/backlink-gap"]["get"]["parameters"]
     got = {p["name"]: (p["in"], p.get("required", False), p["schema"].get("default")) for p in spec}
     assert got == {"business_domain": ("path", True, None), "competitor": ("query", False, None),
-                   "limit": ("query", False, 200), "offset": ("query", False, 0)}  # exactly the four inputs
+                   "limit": ("query", False, 200), "offset": ("query", False, 0), "cursor": ("query", False, None)}  # the four inputs + additive cursor
     assert prov.calls == []
 
 
@@ -615,7 +615,7 @@ async def test_gap_empty_cases(env):
     await run_sync(sf, FakeProvider({"empty.com": [], "full.com": [row("https://w1.com/a", "https://full.com/"), row("https://w2.com/a", "https://full.com/")]}),
                    COMPETITOR_JOBS_PER_TICK=2)
     j = (await gget(c, sf, "/businesses/codigix.co/backlink-gap", params={"competitor": "empty.com"})).json()  # competitor with no backlinks
-    assert j["items"] == [] and j["pagination"] == {"limit": 200, "offset": 0, "total": 0, "returned": 0, "has_more": False} and j["data_complete"] is True
+    assert j["items"] == [] and j["pagination"] == {"limit": 200, "offset": 0, "total": 0, "returned": 0, "has_more": False, "next_cursor": None} and j["data_complete"] is True
     j = (await gget(c, sf, "/businesses/codigix.co/backlink-gap")).json()  # the business has no backlinks at all: every competitor domain is a gap
     assert {i["referring_domain"] for i in j["items"]} == {"w1.com", "w2.com"} and j["pagination"]["total"] == 2
     await own_link(sf, bid, "w1.com")
@@ -650,10 +650,10 @@ async def test_gap_limit_offset_pagination_complete_and_stable(env):
     big2 = [row(f"https://s{i:03d}.org/p", "https://big2.com/") for i in range(210, 250)]
     await run_sync(sf, FakeProvider({"big1.com": big1, "big2.com": big2}), COMPETITOR_JOBS_PER_TICK=2)
     full = (await gget(c, sf, "/businesses/codigix.co/backlink-gap")).json()  # default limit 200
-    assert full["pagination"] == {"limit": 200, "offset": 0, "total": 250, "returned": 200, "has_more": True} and len(full["items"]) == 200
+    assert {k: v for k, v in full["pagination"].items() if k != "next_cursor"} == {"limit": 200, "offset": 0, "total": 250, "returned": 200, "has_more": True} and full["pagination"]["next_cursor"] and len(full["items"]) == 200
     assert full["items"][0]["competitors_count"] == 2 and {i["referring_domain"] for i in full["items"][:40]} == {f"s{i:03d}.org" for i in range(210, 250)}
     rest = (await gget(c, sf, "/businesses/codigix.co/backlink-gap", params={"offset": 200})).json()
-    assert rest["pagination"] == {"limit": 200, "offset": 200, "total": 250, "returned": 50, "has_more": False}
+    assert rest["pagination"] == {"limit": 200, "offset": 200, "total": 250, "returned": 50, "has_more": False, "next_cursor": None}
     walked = []
     for off in range(0, 300, 60):  # 60-wide windows, the last one past the end
         j = (await gget(c, sf, "/businesses/codigix.co/backlink-gap", params={"limit": 60, "offset": off})).json()

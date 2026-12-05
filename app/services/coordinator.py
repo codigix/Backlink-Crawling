@@ -55,12 +55,21 @@ async def coordinate_once(sf: async_sessionmaker, settings: Settings, llm: LLMCl
     """One pass over the businesses that need attention. Returns the number of actions taken (0 = idle)."""
     now = now or utcnow()
     async with sf() as s:
+        # Only businesses the coordinator can act on take a slot of the limit: the seat holder (not held), or one whose open batch
+        # needs housekeeping that authorizes no new work (finish a CRAWLING batch with no open crawl rows, recover an expired search lease).
         rows = (await s.execute(text("""
             SELECT st.business_id, st.status, st.next_attempt_at FROM pipeline_states st
-            WHERE st.status IN ('RUNNING', 'EXHAUSTED') OR EXISTS (SELECT 1 FROM discovery_batches b WHERE b.business_id = st.business_id
-                                                   AND b.status IN ('SEARCH_PENDING','SEARCHING','SEARCH_COMPLETED','CRAWLING'))
-            ORDER BY st.last_batch_completed_at NULLS FIRST, st.business_id LIMIT :n"""),
-                                 {"n": settings.coordinator_businesses_per_tick})).all()
+            LEFT JOIN business_schedule bs ON bs.business_id = st.business_id
+            WHERE (st.status IN ('RUNNING', 'EXHAUSTED') OR EXISTS (SELECT 1 FROM discovery_batches b WHERE b.business_id = st.business_id
+                                                   AND b.status IN ('SEARCH_PENDING','SEARCHING','SEARCH_COMPLETED','CRAWLING')))
+              AND (NOT CAST(:gate AS boolean)
+                   OR (NOT coalesce(bs.held, false) AND """ + scheduler.gate_sql("st.business_id") + """)
+                   OR EXISTS (SELECT 1 FROM discovery_batches b WHERE b.business_id = st.business_id
+                              AND ((b.status = 'CRAWLING' AND NOT EXISTS (SELECT 1 FROM crawl_queue q WHERE q.batch_id = b.id
+                                                                          AND q.status IN ('pending','leased','running','retry_wait')))
+                                   OR (b.status = 'SEARCHING' AND b.lease_expires_at < :now))))
+            ORDER BY coalesce(bs.priority, 0) DESC, st.last_batch_completed_at NULLS FIRST, st.business_id LIMIT :n"""),
+                                 {"n": settings.coordinator_businesses_per_tick, "gate": settings.scheduler_enabled, "now": now})).all()
     actions = 0
     for bid, status, next_attempt in rows:
         try:

@@ -22,6 +22,10 @@ async def start(sf: async_sessionmaker, settings: Settings, raw: str) -> StartRe
     nd = normalize_domain(raw)
     async with sf() as s, s.begin():
         biz, _ = await biz_repo.get_or_create(s, nd.host, nd.registered_domain, raw.strip())
+        held = (await s.execute(text("SELECT hold_reason FROM business_schedule WHERE business_id = :b AND held"), {"b": biz.id})).first()
+        if held is not None:  # an admin hold is lifted only by /admin/scheduler/businesses/{domain}/resume, never by a normal start
+            return StartResponse(status="held", domain=biz.normalized_domain, job_id=None, verification_urls_queued=0,
+                                 message=f"Business is on admin hold ({held[0] or 'no reason given'}): nothing was queued. An admin must call /admin/scheduler/businesses/{biz.normalized_domain}/resume.")
         queued = await discovery.enqueue_job(s, biz.id, "profile", utcnow())
         await coordinator.ensure_state(s, biz.id, resume=True)
         job_id = (await s.execute(select(PipelineRun.id).where(

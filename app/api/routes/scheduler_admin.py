@@ -63,7 +63,7 @@ class BlockIn(Window):
 
 
 class PriorityIn(BaseModel):
-    priority: int | None = Field(None, ge=-100, le=100)  # null clears the override
+    priority: int | None = Field(..., ge=-100, le=100)  # required: an explicit null clears the override, a missing field is a 422
 
 
 async def _event(s, business_id, event, **detail):

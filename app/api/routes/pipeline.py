@@ -17,7 +17,7 @@ async def start(target_domain: str, response: Response, settings: Annotated[Sett
                 sf=Depends(get_session_factory)):
     """Only queues work (HTTP 202). The long-running part is done by `python -m app.workers.crawlee_worker`."""
     result = await pipeline_service.start(sf, settings, target_domain)
-    if result.status == "already_running":
+    if result.status in ("already_running", "held"):
         response.status_code = 200
     return result
 

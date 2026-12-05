@@ -38,7 +38,7 @@ BLOCKED = """EXISTS (SELECT 1 FROM schedule_blocks k WHERE (k.slot_id IS NULL OR
 
 # an active turn that is not inside a live slot although the admin assigned the business to one (slot over, or assigned after the turn began)
 SLOT_STALE = """((t.slot_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM schedule_slots sl WHERE sl.id = t.slot_id AND sl.ends_at > :now))
-   OR (t.slot_id IS NULL AND EXISTS (SELECT 1 FROM slot_assignments a JOIN schedule_slots sl ON sl.id = a.slot_id WHERE a.business_id = t.business_id AND sl.ends_at > :now)))"""
+   OR (t.slot_id IS NULL AND EXISTS (SELECT 1 FROM slot_assignments a JOIN schedule_slots sl ON sl.id = a.slot_id WHERE a.business_id = t.business_id)))"""
 
 # nothing of this business is in flight (expired leases do not count: the existing recovery code reclaims those rows)
 QUIESCENT = """NOT EXISTS (SELECT 1 FROM crawl_queue q WHERE q.business_id = t.business_id AND q.status IN ('leased','running') AND q.lease_expires_at > :now)
@@ -138,15 +138,22 @@ async def _allocate(s, settings: Settings, now: datetime, out: dict, keen_ok: bo
               ARRAY(SELECT a.business_id FROM slot_assignments a WHERE a.slot_id = sl.id) AS members
             FROM schedule_slots sl WHERE sl.ends_at > :now ORDER BY sl.starts_at, sl.id"""), {"now": now})).all()
     running = {r.id: r.running for r in slots}
+    assigned = set((await s.execute(text("SELECT DISTINCT business_id FROM slot_assignments"))).scalars().all())  # includes ended slots
     waiting = []  # eligible but no capacity: candidates for preemption
+    slot_waiting = []  # eligible, assigned, but every open slot of theirs is full: candidates for in-slot preemption
     for bid, prio, paused_turn in cands:
         mine = [sl for sl in slots if bid in sl.members]
         slot_id = None
         if mine:  # an explicit assignment is authoritative: run only inside an open, unblocked, non-full assigned slot
             ok = [sl for sl in mine if sl.open_now and not sl.blocked and running[sl.id] < sl.capacity]
             if not ok:
+                full = {sl.id for sl in mine if sl.open_now and not sl.blocked and running[sl.id] >= sl.capacity}
+                if full:
+                    slot_waiting.append((bid, prio, full))
                 continue  # SCHEDULE_WAIT: its slot is not open (yet), blocked or full; costs no execution time
             slot_id = ok[0].id
+        elif bid in assigned:
+            continue  # SCHEDULE_WAIT: assigned only to slots that already ended; never falls back to unrestricted running
         if held >= settings.scheduler_max_active_businesses:
             waiting.append((bid, prio))
             continue
@@ -165,11 +172,23 @@ async def _allocate(s, settings: Settings, now: datetime, out: dict, keen_ok: bo
         if slot_id:
             running[slot_id] += 1
     # 5. preemption: only a strictly higher priority displaces running work, and only as many turns as are needed
-    if not waiting:
+    if not waiting and not slot_waiting:
         return
     inflight = (await s.execute(text("SELECT count(*) FROM execution_turns WHERE status = 'draining'"))).scalar_one()  # will free capacity by itself
-    victims = (await s.execute(text("""SELECT t.id, t.business_id, bs.priority FROM execution_turns t JOIN business_schedule bs USING (business_id)
+    victims = (await s.execute(text("""SELECT t.id, t.business_id, t.slot_id, bs.priority FROM execution_turns t JOIN business_schedule bs USING (business_id)
                                        WHERE t.status = 'active' ORDER BY bs.priority, t.used_s DESC, t.id"""))).all()
+    draining_in = {r[0]: r[1] for r in (await s.execute(text(
+        "SELECT slot_id, count(*) FROM execution_turns WHERE status = 'draining' AND slot_id IS NOT NULL GROUP BY 1"))).all()}
+    for bid, prio, full in slot_waiting:  # a full slot: only a lower-priority turn of that same slot is asked to drain
+        free = next((sid for sid in full if draining_in.get(sid)), None)
+        if free is not None:
+            draining_in[free] -= 1  # a turn of this slot is already draining and will hand the seat over
+            continue
+        v = next((v for v in victims if v.slot_id in full and v.priority < prio), None)
+        if v is None:
+            continue
+        victims.remove(v)
+        await _preempt(s, now, v, bid, prio, out)
     for bid, prio in waiting:
         if inflight > 0:
             inflight -= 1
@@ -178,6 +197,10 @@ async def _allocate(s, settings: Settings, now: datetime, out: dict, keen_ok: bo
         if v is None:
             break
         victims.remove(v)
-        await s.execute(text("UPDATE execution_turns SET status = 'draining', reason = 'PREEMPTED' WHERE id = :t AND status = 'active'"), {"t": v.id})
-        await _event(s, now, v.business_id, v.id, "PREEMPTED", by_business_id=bid, by_priority=prio)
-        out["preempted"] += 1
+        await _preempt(s, now, v, bid, prio, out)
+
+
+async def _preempt(s, now, v, by_bid: int, by_prio: int, out: dict) -> None:
+    await s.execute(text("UPDATE execution_turns SET status = 'draining', reason = 'PREEMPTED' WHERE id = :t AND status = 'active'"), {"t": v.id})
+    await _event(s, now, v.business_id, v.id, "PREEMPTED", by_business_id=by_bid, by_priority=by_prio)
+    out["preempted"] += 1

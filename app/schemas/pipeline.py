@@ -6,7 +6,7 @@ from app.schemas.business import Pagination
 
 
 class StartResponse(BaseModel):
-    status: str  # queued | already_running
+    status: str  # queued | already_running | held
     domain: str
     job_id: int | None
     verification_urls_queued: int

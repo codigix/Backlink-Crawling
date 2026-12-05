@@ -51,8 +51,10 @@ async def remove_competitor(business_domain: str, competitor_domain: str, sf=Dep
 async def backlink_gap(business_domain: str, session: Session, settings: Annotated[Settings, Depends(get_settings)],
                        competitor: Annotated[str | None, Query(description="competitor domain to compare against; omit for all competitors")] = None,
                        limit: Annotated[int, Query(ge=1, le=2000, description="results to return")] = 200,
-                       offset: Annotated[int, Query(ge=0, description="results to skip")] = 0):
-    page = await svc.backlink_gap(session, business_domain, competitor=competitor, limit=limit, offset=offset)
+                       offset: Annotated[int, Query(ge=0, description="results to skip")] = 0,
+                       cursor: Annotated[str | None, Query(max_length=512, description="`pagination.next_cursor` of the previous page; "
+                                                           "keyset pagination, fast at any depth. Takes the place of `offset`")] = None):
+    page = await svc.backlink_gap(session, business_domain, competitor=competitor, limit=limit, offset=offset, cursor=cursor)
     # the page is already a validated GapPage: serialize it once with pydantic-core instead of validating + re-encoding it again in FastAPI
     return Response(page.model_dump_json(), media_type="application/json")
 

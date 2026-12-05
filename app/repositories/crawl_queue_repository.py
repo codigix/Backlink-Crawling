@@ -160,36 +160,40 @@ async def lease(s: AsyncSession, worker_id: str, now: datetime, settings: Settin
     get the same row."""
     cand = (await s.execute(text("""
         WITH active AS (SELECT business_id, count(*) AS n FROM crawl_queue WHERE status IN ('leased','running') GROUP BY 1)
-        SELECT c.id, c.business_id, c.referring_domain
+        SELECT c.id, c.business_id, c.referring_domain, coalesce(bs.priority, 0) AS prio
         FROM businesses b LEFT JOIN active a ON a.business_id = b.id
+        LEFT JOIN business_schedule bs ON bs.business_id = b.id
         CROSS JOIN LATERAL (
-            SELECT q.id, q.business_id, q.referring_domain, q.priority FROM crawl_queue q
+            SELECT q.id, q.business_id, q.referring_domain, q.priority, q.next_crawl_at FROM crawl_queue q
             WHERE q.business_id = b.id AND q.status IN ('pending','retry_wait') AND q.next_crawl_at <= :now
               AND NOT EXISTS (SELECT 1 FROM domain_throttle t WHERE t.domain = q.referring_domain AND t.blocked_until > :now)  -- 429 back-off
             ORDER BY q.priority DESC, q.next_crawl_at, q.id
             LIMIT GREATEST(:cap - COALESCE(a.n, 0), 0)) c
         WHERE NOT CAST(:gate AS boolean) OR """ + gate_sql("c.business_id") + """  -- central scheduler: only businesses holding a turn
+        ORDER BY coalesce(bs.priority, 0) DESC, b.id, c.priority DESC, c.next_crawl_at, c.id  -- keeps each business's own URL order
     """), {"now": now, "cap": settings.crawlee_max_leased_per_business, "gate": settings.scheduler_enabled})).all()
     busy = {r[0] for r in (await s.execute(text(
         "SELECT DISTINCT referring_domain FROM crawl_queue WHERE status IN ('leased','running')"))).all()}
     # round-robin across businesses, then per-domain politeness cap
-    lanes: dict[int, list] = {}
+    tiers: dict[int, dict[int, list]] = {}  # priority -> business -> rows: higher tiers are served first, round-robin inside a tier
     for c in cand:
-        lanes.setdefault(c.business_id, []).append(c)
+        tiers.setdefault(c.prio, {}).setdefault(c.business_id, []).append(c)
     picked, per_dom = [], {}
-    while lanes and len(picked) < settings.crawlee_batch_size:
-        for b in list(lanes):
-            c = lanes[b].pop(0) if lanes[b] else None
-            if not lanes[b]:
-                del lanes[b]
-            if c is None or c.referring_domain in busy:
-                continue
-            if per_dom.get(c.referring_domain, 0) >= settings.crawlee_per_domain_batch:
-                continue
-            per_dom[c.referring_domain] = per_dom.get(c.referring_domain, 0) + 1
-            picked.append(c.id)
-            if len(picked) >= settings.crawlee_batch_size:
-                break
+    for prio in sorted(tiers, reverse=True):
+        lanes = tiers[prio]
+        while lanes and len(picked) < settings.crawlee_batch_size:
+            for b in list(lanes):
+                c = lanes[b].pop(0) if lanes[b] else None
+                if not lanes[b]:
+                    del lanes[b]
+                if c is None or c.referring_domain in busy:
+                    continue
+                if per_dom.get(c.referring_domain, 0) >= settings.crawlee_per_domain_batch:
+                    continue
+                per_dom[c.referring_domain] = per_dom.get(c.referring_domain, 0) + 1
+                picked.append(c.id)
+                if len(picked) >= settings.crawlee_batch_size:
+                    break
     if not picked:
         return []
     sub = (select(CrawlQueue.id).where(CrawlQueue.id.in_(picked), CrawlQueue.status.in_(ELIGIBLE), CrawlQueue.next_crawl_at <= now)

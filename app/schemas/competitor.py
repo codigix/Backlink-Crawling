@@ -170,6 +170,7 @@ class OffsetPagination(BaseModel):
     total: int  # all opportunities, not just this slice
     returned: int
     has_more: bool
+    next_cursor: str | None = None  # additive: pass as `cursor` for the next page (keyset, no OFFSET scan); null on the last page
 
     @classmethod
     def of(cls, limit: int, offset: int, total: int, returned: int) -> "OffsetPagination":
