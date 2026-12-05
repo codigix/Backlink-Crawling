@@ -167,7 +167,7 @@ class Settings(BaseSettings):
     competitor_max_per_request: int = 50
 
     max_records_per_provider: int = Field(5000,validation_alias="MAX_RECORDS_PER_PROVIDER")
-    page_size: int = 1000  # APIBacklinks accepts 10-1000
+    page_size: int = 500  # APIBacklinks documents 10-1000, but 1000 rows makes it drop the connection (RemoteProtocolError) on large domains; 800 and below worked
     http_timeout_seconds: float = 20.0
     http_max_attempts: int = 3
     http_backoff_base_seconds: float = 0.5
