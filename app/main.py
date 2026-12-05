@@ -1,6 +1,8 @@
+import secrets
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Security
+from fastapi.security import APIKeyHeader
 from fastapi.responses import JSONResponse
 
 from app.api.routes import admin_metrics, backlinks, businesses, competitors, discovery, pipeline, referring_domains, scheduler_admin, seeds
@@ -39,7 +41,15 @@ def create_app(settings: Settings | None = None, providers: list[BacklinkProvide
         if engine:
             await engine.dispose()
 
+    api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)  # also adds the Authorize button in /docs
+
+    def require_api_key(key: str | None = Security(api_key_header)) -> None:
+        expected = settings.auth_key.get_secret_value() if settings.auth_key else ""
+        if expected and not (key and secrets.compare_digest(key, expected)):
+            raise HTTPException(401, "bad or missing X-API-Key")
+
     app = FastAPI(title="Backlink Finder & Checker", version="0.1.0", lifespan=lifespan,
+                  dependencies=[Depends(require_api_key)],
                   description="Database-first backlink intelligence. GET routes read PostgreSQL only; "
                               "POST /discovery/onboard is the only route that may call external providers.")
     app.state.settings = settings

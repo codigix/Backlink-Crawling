@@ -147,6 +147,7 @@ class Settings(BaseSettings):
     scheduler_turn_seconds: float = Field(10800.0, validation_alias="SCHEDULER_TURN_SECONDS")  # 3 h of active time per turn
     scheduler_max_accrual_gap_seconds: float = 900.0  # one accounting step never charges more (downtime is not execution time)
     scheduler_timezone: str = Field("UTC", validation_alias="SCHEDULER_TIMEZONE")  # for naive datetimes sent to the admin API
+    auth_key: SecretStr | None = Field(None, validation_alias="AUTH_KEY")  # unset = API open (local/tests); set = every route needs header X-API-Key
     scheduler_admin_token: SecretStr | None = Field(None, validation_alias="SCHEDULER_ADMIN_TOKEN")  # unset = admin routes refuse everything
 
     worker_poll_seconds: float = Field(5.0, validation_alias="WORKER_POLL_SECONDS")
