@@ -85,6 +85,9 @@ class BlockedHostError(Exception):
     pass
 
 
+BROWSER_LAUNCH_MARKS = ("Running as root without --no-sandbox", "Chromium sandboxing failed", "BrowserType.launch")
+
+
 class ExcludedPathError(Exception):
     """A redirect (or browser navigation) led to a URL whose path is excluded: that URL is never requested."""
 
@@ -362,6 +365,9 @@ class BatchRunner:
         if self.interrupted:  # shutdown cut the request short (e.g. net::ERR_ABORTED): resumable, not a website failure
             return await self._interrupt(job)
         text = f"{type(error).__name__}: {error}"
+        if any(m in str(x) for x in chain for m in BROWSER_LAUNCH_MARKS):  # our infrastructure failed, not the website: deferred, no retry consumed
+            # shortcut: fixed wait, not escalating (no per-job state to keep it); upgrade if browser outages outlast minutes
+            return await self._defer(job, utcnow() + timedelta(seconds=self.settings.crawlee_retry_backoff_seconds))
         cause = error.__cause__ or error
         if BLOCKED_MARK in text or isinstance(cause, BlockedHostError):
             outcome = "blocked"

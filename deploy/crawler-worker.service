@@ -1,0 +1,27 @@
+# NOT applied to any server. Review, then follow deploy/README-worker-user.md.
+[Unit]
+Description=Backlink crawler worker
+After=network.target postgresql.service
+
+[Service]
+User=backlink-crawler
+Group=backlink-crawler
+WorkingDirectory=/opt/Backlink-Crawling
+EnvironmentFile=/opt/Backlink-Crawling/.env
+Environment=PLAYWRIGHT_BROWSERS_PATH=/var/lib/backlink-crawler/browsers
+Environment=HOME=/var/lib/backlink-crawler
+Environment=TMPDIR=/var/lib/backlink-crawler/tmp
+ExecStart=/opt/Backlink-Crawling/.venv/bin/python -m app.workers.crawlee_worker
+Restart=always
+RestartSec=10
+TimeoutStopSec=90
+LimitNOFILE=65536
+# keep the existing resource limits (MemoryMax, CPUQuota, ...) from the current unit here
+StateDirectory=backlink-crawler
+StateDirectoryMode=0750
+NoNewPrivileges=true
+ProtectHome=true
+ReadWritePaths=/var/lib/backlink-crawler
+
+[Install]
+WantedBy=multi-user.target

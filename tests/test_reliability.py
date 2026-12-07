@@ -177,6 +177,19 @@ async def test_shutdown_abort_is_interrupted_resumable_and_costs_no_retry(sf, we
     assert stats["pages"] == 1 and await scalar(sf, "select count(*) from backlink_records") == 1
 
 
+async def test_browser_launch_failure_is_deferred_not_a_retry_or_immediate_requeue(sf, web):
+    web.page("bl-site.com", "/p", html(LINK))
+    worker, _ = await setup(sf, web, [("bl-site.com", "/p")], cfg(CRAWLEE_RESPECT_ROBOTS_TXT=False))
+    jobs = await lease_jobs(sf, worker.settings)
+    r = runner_mod.BatchRunner(sf, worker.settings, "w-int", asyncio.Event())
+    r.key_of, r.by_key = {j.id: f"{j.id}-k" for j in jobs}, {f"{j.id}-k": j for j in jobs}
+    await r._on_failed(SimpleNamespace(request=SimpleNamespace(unique_key=f"{jobs[0].id}-k")),
+                       Exception("BrowserType.launch: Running as root without --no-sandbox is not supported"))
+    row = (await _rows(sf, "select status, retry_count, lease_owner, next_crawl_at > now() as later from crawl_queue"))[0]
+    assert (row.status, row.retry_count, row.lease_owner, row.later) == ("pending", 0, None, True)
+    assert not await worker.crawl_once()  # nothing leased on the next tick (None)
+
+
 async def test_cancelled_batch_releases_leases_without_consuming_retries(sf, web):
     web.page("cx-site.com", "/", html(LINK))
     orig = web.server.RequestHandlerClass.do_GET
