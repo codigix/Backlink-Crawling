@@ -23,5 +23,6 @@ class SeedUrlsResponse(BaseModel):
     seeds_already_queued: int  # known URL: kept, priority raised
     seeds_duplicate: int  # repeated inside this request
     seeds_rejected: list[dict]  # [{"seed": ..., "reason": ...}]
+    seeds_pending_verification: list[dict] = []  # redirect-dependent seeds not verifiable yet: kept, NOT crawled, re-checked later [{"seed","reason"}]
     pipeline_status: str  # discovery workflow triggered (queued | already_running)
     message: str

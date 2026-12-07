@@ -11,7 +11,7 @@ from app.core.config import Settings
 from app.core.logging import log
 from app.models import CrawlQueue, DiscoveredPage, DiscoveredPageSource
 
-from app.services.scheduler import gate_sql
+from app.services.scheduler import gate_sql, lock_active_turns
 from app.utils.url_filter import is_excluded_url
 
 logger = logging.getLogger(__name__)
@@ -157,10 +157,13 @@ async def recover_and_schedule(s: AsyncSession, now: datetime, settings: Setting
 async def lease(s: AsyncSession, worker_id: str, now: datetime, settings: Settings) -> list[CrawlQueue]:
     """Atomically claim a fair, polite batch. Candidate choice is index-driven and per business (one business
     cannot take the whole batch); the claim itself is UPDATE ... FOR UPDATE SKIP LOCKED, so two workers never
-    get the same row."""
+    get the same row. With the central scheduler on, the active turns are share-locked first and stay locked until commit, so a
+    business that stops being eligible cannot be leased by a stale check (tick() row-locks the turns before it yields them)."""
+    if settings.scheduler_enabled:
+        await lock_active_turns(s)
     cand = (await s.execute(text("""
         WITH active AS (SELECT business_id, count(*) AS n FROM crawl_queue WHERE status IN ('leased','running') GROUP BY 1)
-        SELECT c.id, c.business_id, c.referring_domain, coalesce(bs.priority, 0) AS prio
+        SELECT c.id, c.business_id, c.referring_domain, (CASE WHEN bs.priority_done_at IS NULL THEN coalesce(bs.priority, 0) ELSE 0 END) AS prio
         FROM businesses b LEFT JOIN active a ON a.business_id = b.id
         LEFT JOIN business_schedule bs ON bs.business_id = b.id
         CROSS JOIN LATERAL (
@@ -170,7 +173,7 @@ async def lease(s: AsyncSession, worker_id: str, now: datetime, settings: Settin
             ORDER BY q.priority DESC, q.next_crawl_at, q.id
             LIMIT GREATEST(:cap - COALESCE(a.n, 0), 0)) c
         WHERE NOT CAST(:gate AS boolean) OR """ + gate_sql("c.business_id") + """  -- central scheduler: only businesses holding a turn
-        ORDER BY coalesce(bs.priority, 0) DESC, b.id, c.priority DESC, c.next_crawl_at, c.id  -- keeps each business's own URL order
+        ORDER BY (CASE WHEN bs.priority_done_at IS NULL THEN coalesce(bs.priority, 0) ELSE 0 END) DESC, b.id, c.priority DESC, c.next_crawl_at, c.id  -- keeps each business's own URL order
     """), {"now": now, "cap": settings.crawlee_max_leased_per_business, "gate": settings.scheduler_enabled})).all()
     busy = {r[0] for r in (await s.execute(text(
         "SELECT DISTINCT referring_domain FROM crawl_queue WHERE status IN ('leased','running')"))).all()}
@@ -203,6 +206,25 @@ async def lease(s: AsyncSession, worker_id: str, now: datetime, settings: Settin
                     lease_gen=CrawlQueue.lease_gen + 1)  # new fencing token: every older lease on this row is now stale
             .returning(CrawlQueue))
     return list((await s.execute(stmt)).scalars().all())
+
+
+async def renew(s: AsyncSession, worker_id: str, leases: dict[int, int], settings: Settings) -> set[int]:
+    """Heartbeat: extend the lease of every row this worker still owns under the SAME lease_gen (database clock). Returns the ids renewed;
+    anything missing is lost to this worker (expired, re-leased, fenced, or its business is no longer allowed to run) and must not be worked on.
+    An active turn may always renew; a draining one only inside its bounded drain window, so a yielding business cannot extend ownership forever."""
+    pairs = {i: g for i, g in leases.items() if _valid_token(worker_id, g)}
+    if not pairs:
+        return set()
+    gate = settings.scheduler_enabled
+    res = await s.execute(text("""
+        UPDATE crawl_queue q SET lease_expires_at = clock_timestamp() + make_interval(secs => CAST(:ls AS double precision))
+        FROM unnest(CAST(:ids AS bigint[]), CAST(:gens AS bigint[])) AS v(id, gen)
+        WHERE q.id = v.id AND q.lease_gen = v.gen AND q.lease_owner = :w AND q.status IN ('leased','running') AND q.lease_expires_at > clock_timestamp()
+          AND (NOT CAST(:gate AS boolean) OR EXISTS (SELECT 1 FROM execution_turns t WHERE t.business_id = q.business_id AND (t.status = 'active' OR
+                (t.status = 'draining' AND t.drain_started_at > clock_timestamp() - make_interval(secs => CAST(:dd AS double precision))))))
+        RETURNING q.id"""), {"ls": settings.crawlee_lease_seconds, "ids": list(pairs), "gens": list(pairs.values()), "w": worker_id,
+                             "gate": gate, "dd": settings.scheduler_drain_seconds})
+    return {r[0] for r in res}
 
 
 def _valid_token(worker_id: str | None, lease_gen: int | None) -> bool:

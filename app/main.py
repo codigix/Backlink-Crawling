@@ -5,7 +5,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Security
 from fastapi.security import APIKeyHeader
 from fastapi.responses import JSONResponse
 
-from app.api.routes import admin_metrics, backlinks, businesses, competitors, discovery, pipeline, referring_domains, scheduler_admin, seeds
+from app.api.routes import admin_metrics, backlinks, businesses, competitors, discovery, manual_backlinks, pipeline, referring_domains, scheduler_admin, seeds
 from app.core.config import Settings, get_settings
 from app.core.database import make_api_engine, make_session_factory
 from app.core.logging import setup_logging
@@ -75,7 +75,7 @@ def create_app(settings: Settings | None = None, providers: list[BacklinkProvide
         return JSONResponse(status_code=404, content={"detail": str(e)})
 
     # Order matters: suffix routes must be registered before the greedy /{target_domain:path} list route.
-    for r in (discovery, pipeline, seeds, scheduler_admin, admin_metrics):
+    for r in (discovery, pipeline, seeds, manual_backlinks, scheduler_admin, admin_metrics):
         app.include_router(r.router)
     app.include_router(competitors.biz)  # before `businesses`: its /{target_domain:path} routes would swallow /businesses/x/competitors/y
     app.include_router(competitors.comp)

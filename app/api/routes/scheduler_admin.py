@@ -118,11 +118,17 @@ async def history(domain: str, sf=Depends(get_session_factory)):
     return {"domain": b.normalized_domain, "turns": turns, "events": events}
 
 
-@router.post("/businesses/{domain:path}/priority", summary="Set (or clear with null) the priority override. Higher preempts lower.")
+@router.post("/businesses/{domain:path}/priority", summary="Set (or clear with null) the priority override. A positive value is an EXCLUSIVE request: one owner at a time "
+             "(priority DESC, request time, id); every other business drains and stays paused until the owner finishes.")
 async def set_priority(domain: str, body: PriorityIn, sf=Depends(get_session_factory)):
     async with sf() as s, s.begin():
         bid = await _bid(s, domain)
-        await s.execute(text("UPDATE business_schedule SET priority = :p WHERE business_id = :b"), {"p": body.priority or 0, "b": bid})
+        # request time only moves when the request is new (value changed / previous request finished); a repeat POST never queue-jumps. The scheduler tick does the handoff.
+        await s.execute(text("""UPDATE business_schedule SET priority = :p, priority_done_at = NULL,
+                                priority_set_at = CASE WHEN :p <= 0 THEN NULL
+                                                       WHEN priority IS DISTINCT FROM :p OR priority_done_at IS NOT NULL OR priority_set_at IS NULL THEN CAST(:now AS timestamptz)
+                                                       ELSE priority_set_at END
+                                WHERE business_id = :b"""), {"p": body.priority or 0, "b": bid, "now": utcnow()})
         await _event(s, bid, "PRIORITY_SET", priority=body.priority or 0)
     return {"domain": domain, "priority": body.priority or 0}
 

@@ -95,9 +95,21 @@ async def link_counts(s: AsyncSession, business_id: int) -> dict[str, int]:
     return dict(r._mapping)
 
 
+COUNTER_LOCK_NS = 7241
+
+
+async def lock_business_counters(s: AsyncSession, business_id: int) -> None:
+    """Transaction-scoped per-business lock shared by EVERY writer of the derived counters (manual increment, provider recount,
+    crawler finalize). A recount takes its snapshot after the lock is granted, so it always sees rows a concurrent writer committed;
+    an increment is applied on top of a finished recount. Re-entrant within one transaction. Take it BEFORE writing link rows
+    (writers that hold link-row locks while waiting here could otherwise deadlock with a writer that holds this lock)."""
+    await s.execute(text("SELECT pg_advisory_xact_lock(CAST(:ns AS integer), CAST(:b AS integer))"), {"ns": COUNTER_LOCK_NS, "b": business_id})
+
+
 async def refresh_aggregates(s: AsyncSession, business_id: int, now: datetime) -> None:
     """Rebuild derived read models from stored links: referring-domain counts and the
     per-business counters that paginated reads use as totals."""
+    await lock_business_counters(s, business_id)
     await s.execute(text("""
         INSERT INTO referring_domains (business_id, referring_domain, backlinks_count, dofollow_count,
                                        first_seen, last_seen, created_at, updated_at)
@@ -201,3 +213,78 @@ async def refresh_sitewide(s: AsyncSession, business_id: int, threshold: int) ->
         WHERE r.business_id = :b AND r.source_domain = g.source_domain AND r.normalized_target_url = g.normalized_target_url
           AND coalesce(r.normalized_anchor_text, '') = g.anc AND r.placement = g.placement
     """), {"b": business_id, "t": threshold})
+
+
+# ---------- manual submissions ----------
+
+async def insert_manual_backlinks(s: AsyncSession, rows: list[dict[str, Any]], now: datetime) -> dict[str, tuple[int, bool, str]]:
+    """Insert-only: an existing row (any provider, crawler-verified or not) is never modified, so richer metadata can't be lost.
+    Adds the 'manual' attribution to every row. -> {fingerprint: (id, inserted, status)}"""
+    out: dict[str, tuple[int, bool, str]] = {}
+    rows = sorted(rows, key=lambda r: r["fingerprint"])  # same lock order as upsert_backlinks
+    for i in range(0, len(rows), CHUNK):
+        chunk = rows[i:i + CHUNK]
+        new = {r.fingerprint: (r.id, r.status) for r in (await s.execute(
+            pg_insert(BacklinkRecord).values(chunk).on_conflict_do_nothing(index_elements=["fingerprint"])
+            .returning(BacklinkRecord.id, BacklinkRecord.fingerprint, BacklinkRecord.status))).all()}
+        out.update({fp: (v[0], True, v[1]) for fp, v in new.items()})
+        missing = [r["fingerprint"] for r in chunk if r["fingerprint"] not in new]
+        if missing:  # lost the race to a concurrent insert, or already stored
+            out.update({r.fingerprint: (r.id, False, r.status) for r in (await s.execute(
+                select(BacklinkRecord.id, BacklinkRecord.fingerprint, BacklinkRecord.status)
+                .where(BacklinkRecord.fingerprint.in_(missing)))).all()})
+        si = pg_insert(BacklinkSource).values([{"backlink_id": out[r["fingerprint"]][0], "provider": "manual", "first_seen": now,
+                                                "last_seen": now} for r in chunk])
+        await s.execute(si.on_conflict_do_update(index_elements=["backlink_id", "provider"],
+                                                 set_={"last_seen": func.greatest(BacklinkSource.last_seen, si.excluded.last_seen)}))
+    return out
+
+
+async def insert_manual_candidates(s: AsyncSession, rows: list[dict[str, Any]]) -> set[str]:
+    """-> candidate_keys that were new (the rest already existed)."""
+    from app.models import ManualBacklinkCandidate as C
+    new: set[str] = set()
+    for i in range(0, len(rows), CHUNK):
+        res = await s.execute(pg_insert(C).values(rows[i:i + CHUNK]).on_conflict_do_nothing(index_elements=["candidate_key"])
+                              .returning(C.candidate_key))
+        new.update(r[0] for r in res.all())
+    return new
+
+
+async def refresh_aggregates_for_domains(s: AsyncSession, business_id: int, domains: set[str], editorial_added: int, now: datetime) -> None:
+    """refresh_aggregates for an insert-only change touching few source domains: recounts only those referring_domains rows
+    (ix_backlink_business_srcdomain) and adds the new editorial links to the counter, instead of rescanning the whole business."""
+    await s.execute(text("""
+        INSERT INTO referring_domains (business_id, referring_domain, backlinks_count, dofollow_count,
+                                       first_seen, last_seen, created_at, updated_at)
+        SELECT business_id, source_domain, count(*), count(*) FILTER (WHERE NOT is_nofollow), min(first_seen), max(last_seen), :now, :now
+        FROM backlink_records WHERE business_id = :b AND source_domain = ANY(:d) GROUP BY business_id, source_domain
+        ON CONFLICT (business_id, referring_domain) DO UPDATE SET
+            backlinks_count = EXCLUDED.backlinks_count, dofollow_count = EXCLUDED.dofollow_count,
+            first_seen = LEAST(referring_domains.first_seen, EXCLUDED.first_seen),
+            last_seen = GREATEST(referring_domains.last_seen, EXCLUDED.last_seen), updated_at = :now
+    """), {"b": business_id, "d": sorted(domains), "now": now})
+    await s.execute(text("""UPDATE businesses SET backlink_count = backlink_count + :e,
+        referring_domain_count = (SELECT count(*) FROM referring_domains WHERE business_id = :b) WHERE id = :b"""),
+                    {"b": business_id, "e": editorial_added})
+    await s.execute(text("SELECT gap_mark_businesses(ARRAY[CAST(:b AS integer)])"), {"b": business_id})
+
+
+async def record_manual_sync(s: AsyncSession, business_id: int, entries: list[tuple[int, bool, dict[str, Any]]], now: datetime) -> None:
+    """History of a manual submission: one finished 'manual' sync per business, one observation per submitted link
+    (what the user reported: nofollow flag, anchor, rel). entries = [(backlink_id, inserted, row)]."""
+    from app.models import SyncHistory
+    inserted = sum(1 for _, ins, _ in entries if ins)
+    sync = SyncHistory(business_id=business_id, provider="manual", sync_type="manual", status="success", started_at=now, completed_at=now,
+                       records_received=len(entries), records_inserted=inserted, records_existing=len(entries) - inserted)
+    s.add(sync)
+    await s.flush()
+    seen: dict[int, dict[str, Any]] = {}
+    for bid, _, r in entries:
+        seen.setdefault(bid, {"backlink_id": bid, "sync_id": sync.id, "observed_at": now, "is_nofollow": r["is_nofollow"],
+                              "anchor_text": r["anchor_text"], "rel_attributes": r["rel_attributes"]})
+    vals = list(seen.values())
+    for j in range(0, len(vals), CHUNK):
+        chunk = vals[j:j + CHUNK]
+        await s.execute(pg_insert(BacklinkObservation).values(chunk).on_conflict_do_nothing(index_elements=["backlink_id", "sync_id"]))
+    sync.observations_recorded = len(seen)

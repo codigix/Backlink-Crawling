@@ -143,7 +143,8 @@ async def test_C_equal_priority_is_round_robin(sf):
     ids = [await biz(sf, n, work=False) for n in ("a", "b", "c")]
     for b in ids:
         await add_rows(sf, b, 5)
-    await prio(sf, ids[0], 7)  # a: higher; b, c equal and lower
+    await prio(sf, ids[1], -1)  # b, c demoted (positive priority is exclusive now): a is the higher tier, b and c are equal
+    await prio(sf, ids[2], -1)
     await scheduler.tick(sf, c, T0)
     async with sf() as s, s.begin():
         got = await queue.lease(s, "w1", T0, c)
@@ -189,7 +190,7 @@ async def test_E_higher_priority_takes_a_full_slot_after_safe_drain(sf):
     await assign(sf, s2, other)
     await scheduler.tick(sf, c, T0)
     assert (await turns(sf))[lo].status == "active" and hi not in await turns(sf)
-    await prio(sf, hi, 100)
+    await prio(sf, lo, -100)  # lo demoted (positive priority is exclusive now): hi outranks it
     # in-flight work: the victim must drain, not be revoked
     async with sf() as s, s.begin():
         await s.execute(text("UPDATE crawl_queue SET status = 'leased', lease_owner = 'w', lease_expires_at = :e WHERE business_id = :b"),
@@ -228,7 +229,7 @@ async def test_E_higher_priority_in_other_slot_is_not_a_victim(sf):
     s2 = await mk_slot(sf, T0 - H, T0 + 5 * H)
     await assign(sf, s1, a)
     await assign(sf, s2, b)
-    await prio(sf, b, 100)
+    await prio(sf, a, -100)  # b outranks a, but lives in another slot: not a victim
     for i in range(3):
         await scheduler.tick(sf, c, T0 + timedelta(seconds=5 * i))
     assert {r.status for r in (await turns(sf)).values()} == {"active"} and len(await turns(sf)) == 2

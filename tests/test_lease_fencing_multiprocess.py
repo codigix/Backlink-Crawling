@@ -22,7 +22,9 @@ from app.models.scheduler import ExecutionTurn
 from app.repositories import crawl_queue_repository as queue
 from app.services import crawl_service as svc
 
-REAL_FENCING_DB = "bf_fencing_real_e2e"
+# Defaults = the restored 0019 copy. Override both to run against a clone migrated to head (the new code reads 0025 columns).
+REAL_FENCING_DB = os.environ.get("BF_FENCING_DB", "bf_fencing_real_e2e")
+EXPECTED_REV = os.environ.get("BF_FENCING_REV", "0019")
 BASELINE_TABLES = (
     "businesses",
     "crawl_queue",
@@ -290,7 +292,7 @@ async def real_db_probe():
     try:
         async with sf() as s:
             rev = (await s.execute(text("SELECT version_num FROM alembic_version"))).scalar_one()
-            assert rev == "0019", f"Unexpected revision on {REAL_FENCING_DB}: {rev}"
+            assert rev == EXPECTED_REV, f"Unexpected revision on {REAL_FENCING_DB}: {rev}"
             before_counts = {
                 t: (await s.execute(text(f"SELECT count(*) FROM {t}"))).scalar_one() for t in BASELINE_TABLES
             }

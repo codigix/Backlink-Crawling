@@ -23,6 +23,7 @@ from app.repositories import crawl_queue_repository as queue
 from app.services import crawl_service as svc
 from app.services import competitor_sync, coordinator, db_pressure, gap_snapshot, scheduler, target_domain_resolver
 from app.services import discovery_service as discovery
+from app.services import seed_service
 from app.services.sync_service import utcnow
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,8 @@ class Worker:
     async def crawl_once(self, lease_settings: Settings | None = None) -> dict | None:
         now = utcnow()
         async with self.sf() as s, s.begin():
+            if self.settings.scheduler_enabled:
+                await scheduler.lock_active_turns(s)  # same lock order as scheduler.tick (turns before crawl rows): no deadlock, no stale gate
             recovered, rescheduled = await queue.recover_and_schedule(s, now, self.settings)
             rows = await queue.lease(s, self.worker_id, now, lease_settings or self.settings)
             snapshot = [(r.id, r.business_id, r.url, r.depth, r.provider, r.retry_count, r.render_js, r.batch_id, r.lease_gen) for r in rows]
@@ -84,6 +87,7 @@ class Worker:
         if self.settings.scheduler_enabled:
             await scheduler.tick(self.sf, self.settings)  # turns first: everything below only serves businesses that hold one
         did = await self.run_pipeline_jobs()
+        did += await seed_service.verify_pending(self.sf, self.settings)  # held short-link seeds: bounded re-verification
         # coordinator: finishes completed batches and starts the next search; stateless, so restarts just continue
         steps = await coordinator.coordinate_once(self.sf, self.settings, self.llm, self.keenable)
         # competitor backlink ingestion / 18-day refresh: atomic leases, one job per competitor domain

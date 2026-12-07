@@ -27,6 +27,7 @@ from app.crawler import throttle
 from app.crawler.redirects import UA, resolve_redirects
 from app.repositories import crawl_queue_repository as queue
 from app.services import crawl_service as svc
+from app.services import scheduler
 from app.services.sync_service import utcnow
 from app.utils.netsafe import host_resolves_public
 from app.utils.target_match import is_target_business_link
@@ -139,6 +140,8 @@ class BatchRunner:
         self.key_of: dict[int, str] = {}
         self.path_skipped: dict[str, str] = {}  # unique_key -> reason, for browser redirects aborted in the route handler
         self.t0: dict[str, float] = {}  # unique_key -> monotonic start of the fetch
+        self.lost: set[int] = set()  # queue ids whose lease the heartbeat could no longer renew: never started, never worked on
+        self._auth: dict[int, tuple[float, bool]] = {}  # business_id -> (monotonic time, may start new work); 1 s cache
         # Per-batch counters, one meaning each: jobs = pages + requeued_js + failed + deferred + interrupted + released.
         # Crawlee's own statistics (engine_*) cover only the requests handed to that one crawler run, never the whole batch.
         self.stats = {"jobs": 0, "pages": 0, "backlinks": 0, "new_backlinks": 0, "new_urls": 0, "failed": 0, "blocked": 0,
@@ -275,6 +278,9 @@ class BatchRunner:
     async def _gate(self, ctx) -> None:
         """Pre-navigation hook of BOTH renderers: robots crawl-delay, per-domain interval and 429 windows, shared by all
         workers through PostgreSQL. A long wait defers the job instead of occupying a crawler slot."""
+        job = self.by_key.get(ctx.request.unique_key)
+        if job is not None and not await self._authorized(job):
+            raise DeferredError(utcnow())  # no new request for a yielding business: the URL goes straight back to the queue, no attempt consumed
         url, dom = ctx.request.url, throttle.domain_key(ctx.request.url)
         host = urlparse(url).hostname or ""
         if not (self.settings.crawlee_allow_private_hosts or await host_resolves_public(host)):
@@ -374,8 +380,51 @@ class BatchRunner:
             if job.url == url and job.id not in self.done:
                 await self._failure(job, "blocked", None, f"skipped: {reason}")
 
+    # ----- lease heartbeat / cooperative cancellation -----
+    async def _heartbeat(self, jobs: list[svc.Job]) -> None:
+        """Renews every lease of this batch that is not finished yet, every lease_seconds/3, under the original lease_gen. A lease the database
+        refuses to renew (superseded, fenced, or its business lost its turn past the drain window) goes to self.lost: _gate then returns its
+        job to the queue instead of starting a request."""
+        every = max(0.2, self.settings.crawlee_lease_seconds / 3)
+        live = {j.id: j.lease_gen for j in jobs}
+        while True:
+            await asyncio.sleep(every)
+            pending = {i: g for i, g in live.items() if i not in self.done and i not in self.lost}
+            if not pending:
+                continue
+            try:
+                async with self.sf() as s, s.begin():
+                    ok = await queue.renew(s, self.worker_id, pending, self.settings)
+            except Exception as e:  # noqa: BLE001 - a failed heartbeat must not kill the batch; the next beat retries (the lease still has 2/3 left)
+                log(logger, "lease heartbeat failed", level=logging.WARNING, worker_id=self.worker_id, error=repr(e)[:200])
+                continue
+            if lost := set(pending) - ok:
+                self.lost |= lost
+                log(logger, "lease lost", level=logging.WARNING, worker_id=self.worker_id, jobs=len(lost))
+
+    async def _authorized(self, job: svc.Job) -> bool:
+        """May this job START a request? Not after its lease was lost, and not once its business no longer holds an active turn."""
+        if job.id in self.lost:
+            return False
+        if not self.settings.scheduler_enabled:
+            return True
+        hit = self._auth.get(job.business_id)
+        if hit and time.monotonic() - hit[0] < 1.0:
+            return hit[1]
+        ok = await scheduler.is_active(self.sf, self.settings, job.business_id)
+        self._auth[job.business_id] = (time.monotonic(), ok)
+        return ok
+
     # ----- run -----
     async def run(self, jobs: list[svc.Job]) -> dict:
+        hb = asyncio.create_task(self._heartbeat(jobs))
+        try:
+            return await self._run(jobs)
+        finally:
+            hb.cancel()
+            await asyncio.gather(hb, return_exceptions=True)
+
+    async def _run(self, jobs: list[svc.Job]) -> dict:
         # Crawlee de-duplicates by unique_key in a process-wide queue, so every attempt needs a fresh key
         # (a re-crawl of the same DB row must not be mistaken for an already-handled request).
         _sigint.hit = False

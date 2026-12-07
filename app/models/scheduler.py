@@ -11,12 +11,18 @@ class BusinessSchedule(Base):
     """One row per business (created automatically by the scheduler tick): admin priority override + hold flag."""
 
     __tablename__ = "business_schedule"
+    __table_args__ = (Index("uq_exclusive_owner", text("(true)"), unique=True, postgresql_where=text("exclusive_since IS NOT NULL")),)  # at most one owner, enforced by PostgreSQL
 
     business_id: Mapped[int] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), primary_key=True)
     priority: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # higher wins; 0 = normal
     held: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))  # admin pause/hold: never auto-scheduled
     hold_reason: Mapped[str | None] = mapped_column(Text)
     last_turn_ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # round-robin fairness among equals
+    # Exclusive priority (migration 0025). priority > 0 is a request; the scheduler grants it to ONE business at a time:
+    # order = priority DESC, priority_set_at ASC, business_id ASC. exclusive_since IS NOT NULL marks the single current owner.
+    priority_set_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    priority_done_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # request finished (done/failed/budget): no longer exclusive
+    exclusive_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class ScheduleSlot(Base):
@@ -71,6 +77,7 @@ class ExecutionTurn(Base):
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_accounted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    drain_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # bounds how long in-flight work may keep renewing leases
     resumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

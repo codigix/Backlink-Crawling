@@ -40,10 +40,41 @@ BLOCKED = """EXISTS (SELECT 1 FROM schedule_blocks k WHERE (k.slot_id IS NULL OR
 SLOT_STALE = """((t.slot_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM schedule_slots sl WHERE sl.id = t.slot_id AND sl.ends_at > :now))
    OR (t.slot_id IS NULL AND EXISTS (SELECT 1 FROM slot_assignments a JOIN schedule_slots sl ON sl.id = a.slot_id WHERE a.business_id = t.business_id)))"""
 
-# nothing of this business is in flight (expired leases do not count: the existing recovery code reclaims those rows)
-QUIESCENT = """NOT EXISTS (SELECT 1 FROM crawl_queue q WHERE q.business_id = t.business_id AND q.status IN ('leased','running') AND q.lease_expires_at > :now)
-  AND NOT EXISTS (SELECT 1 FROM discovery_batches d WHERE d.business_id = t.business_id AND d.status = 'SEARCHING' AND d.lease_expires_at > :now)
-  AND NOT EXISTS (SELECT 1 FROM pipeline_runs r WHERE r.business_id = t.business_id AND r.status = 'running' AND r.lease_expires_at > :now)"""
+# nothing of this business is in flight. An expired lease still counts for :grace seconds (the request timeout): the database fences the old
+# worker's writes at expiry, but its HTTP request may still be running. Crashed workers stop renewing, so they block for at most lease + grace.
+_LIVE = "> CAST(:now AS timestamptz) - make_interval(secs => CAST(:grace AS double precision))"
+QUIESCENT = f"""NOT EXISTS (SELECT 1 FROM crawl_queue q WHERE q.business_id = {{b}} AND q.status IN ('leased','running') AND q.lease_expires_at {_LIVE})
+  AND NOT EXISTS (SELECT 1 FROM discovery_batches d WHERE d.business_id = {{b}} AND d.status = 'SEARCHING' AND d.lease_expires_at {_LIVE})
+  AND NOT EXISTS (SELECT 1 FROM pipeline_runs r WHERE r.business_id = {{b}} AND r.status = 'running' AND r.lease_expires_at {_LIVE})"""
+
+# A finished exclusive request keeps its number but stops counting everywhere (ordering, preemption, lease tiers).
+# the owner's OWN already-running turn also waits while any other business still has a running/draining turn: exclusive execution starts
+# only after the safe handoff (the owner resumes in the tick that finds everybody else quiescent)
+HANDOFF = """(t.business_id = CAST(:owner AS integer) AND EXISTS (SELECT 1 FROM execution_turns o WHERE o.business_id <> t.business_id AND o.status IN ('active','draining')))"""
+
+
+def eff_priority(alias: str) -> str:
+    return f"(CASE WHEN {alias}.priority_done_at IS NULL THEN {alias}.priority ELSE 0 END)"
+
+
+# Exclusive owner policy. The finite unit of an exclusive request is ONE discovery cycle plus the backlog it depends on:
+# done = nothing open in the pipeline (no pending/retry_wait/leased/running crawl row, no open batch, no profile job) AND, while discovery is
+# RUNNING, a batch completed after ownership began. A temporarily empty queue (retry backoff, throttle, Keenable limit, delayed search)
+# is NOT done: the owner keeps ownership (explicit waiting) until the turn budget is used up.
+OWNER_NOTHING_OPEN = """NOT EXISTS (SELECT 1 FROM crawl_queue q WHERE q.business_id = bs.business_id AND q.status IN ('pending','retry_wait','leased','running'))
+  AND NOT EXISTS (SELECT 1 FROM discovery_batches d WHERE d.business_id = bs.business_id AND d.status IN ('SEARCH_PENDING','SEARCHING','SEARCH_COMPLETED','CRAWLING'))
+  AND NOT EXISTS (SELECT 1 FROM pipeline_runs r WHERE r.business_id = bs.business_id AND r.status IN ('queued','running'))"""
+OWNER_DONE = f"""({OWNER_NOTHING_OPEN}
+  AND (NOT EXISTS (SELECT 1 FROM pipeline_states p WHERE p.business_id = bs.business_id AND p.status = 'RUNNING')
+       OR EXISTS (SELECT 1 FROM pipeline_states p WHERE p.business_id = bs.business_id AND p.last_batch_completed_at >= bs.exclusive_since)))"""
+# terminal failure: the loop needs a human (ERROR) or the business has no profile and none is being built, and nothing is left to run
+OWNER_FAILED = f"""({OWNER_NOTHING_OPEN}
+  AND (EXISTS (SELECT 1 FROM pipeline_states p WHERE p.business_id = bs.business_id AND p.status = 'ERROR')
+       OR NOT EXISTS (SELECT 1 FROM business_profiles bp WHERE bp.business_id = bs.business_id AND bp.is_current)))"""
+# an owner must itself be allowed to run now: not assigned only to slots that are closed/blocked
+SCHED_OK = f"""(NOT EXISTS (SELECT 1 FROM slot_assignments a WHERE a.business_id = bs.business_id)
+   OR EXISTS (SELECT 1 FROM slot_assignments a JOIN schedule_slots sl ON sl.id = a.slot_id WHERE a.business_id = bs.business_id
+              AND sl.starts_at <= :now AND sl.ends_at > :now AND NOT {BLOCKED.format(slot='sl.id')}))"""
 
 
 def gate_sql(business_col: str) -> str:
@@ -71,12 +102,26 @@ async def on_worker_start(sf, now: datetime | None = None) -> None:
         await s.execute(text("UPDATE execution_turns SET last_accounted_at = :n WHERE status IN ('active','draining')"), {"n": now or utcnow()})
 
 
+async def lock_active_turns(s) -> None:
+    """Claim paths call this FIRST in their transaction. It share-locks every active turn until commit, so tick() (which row-locks them)
+    can neither change a turn between the eligibility check and the claim, nor judge a business quiescent while a claim is uncommitted."""
+    await s.execute(text("SELECT 1 FROM execution_turns WHERE status = 'active' FOR SHARE"))
+
+
+async def require_active(s, business_id: int) -> bool:
+    """Atomic single-business gate for a claim in the caller's transaction: True only while the business holds an active turn (row stays share-locked)."""
+    return (await s.execute(text("SELECT 1 FROM execution_turns WHERE business_id = :b AND status = 'active' FOR SHARE"), {"b": business_id})).first() is not None
+
+
 async def tick(sf, settings: Settings, now: datetime | None = None) -> dict:
     """One scheduling round (one short transaction, no network I/O). Returns counters for logging/tests."""
     now = now or utcnow()
-    out = {"started": 0, "resumed": 0, "draining": 0, "yielded": 0, "preempted": 0}
+    out = {"started": 0, "resumed": 0, "draining": 0, "yielded": 0, "preempted": 0, "exclusive": 0, "fenced": 0}
+    grace = float(settings.crawlee_request_timeout) + 5.0
     async with sf() as s, s.begin():
         await s.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": LOCK})
+        # wait for every uncommitted claim on a running turn, then read fresh state (each statement is a new READ COMMITTED snapshot)
+        await s.execute(text("SELECT 1 FROM execution_turns WHERE status IN ('active','draining') FOR UPDATE"))
         await s.execute(text("INSERT INTO business_schedule (business_id) SELECT id FROM businesses ON CONFLICT DO NOTHING"))  # old + new businesses
         keen_ok = (await s.execute(text("SELECT count(*) FROM discovery_batches WHERE started_at >= date_trunc('day', CAST(:n AS timestamptz))"),
                                    {"n": now})).scalar_one() < settings.keenable_daily_request_limit  # same count the coordinator enforces
@@ -91,18 +136,32 @@ async def tick(sf, settings: Settings, now: datetime | None = None) -> dict:
               ELSE 'idle' END WHERE status IN ('active','draining')"""))
         # 2. turns whose in-flight work is done release their capacity
         done = (await s.execute(text(f"""UPDATE execution_turns t SET paused_at = :now,
-                  status = CASE WHEN reason IN ('TIME_SLICE_EXPIRED','IDLE') THEN 'completed' ELSE 'paused' END,
-                  completed_at = CASE WHEN reason IN ('TIME_SLICE_EXPIRED','IDLE') THEN CAST(:now AS timestamptz) END
-                WHERE status = 'draining' AND {QUIESCENT} RETURNING t.id, t.business_id, t.status, t.reason, t.used_s"""), {"now": now})).all()
+                  status = CASE WHEN reason IN ('TIME_SLICE_EXPIRED','IDLE','PRIORITY_DONE') THEN 'completed' ELSE 'paused' END,
+                  completed_at = CASE WHEN reason IN ('TIME_SLICE_EXPIRED','IDLE','PRIORITY_DONE') THEN CAST(:now AS timestamptz) END
+                WHERE status = 'draining' AND {QUIESCENT.format(b='t.business_id')} RETURNING t.id, t.business_id, t.status, t.reason, t.used_s"""),
+                                  {"now": now, "grace": grace})).all()
         for tid, bid, st, why, used in done:
             await s.execute(text("UPDATE business_schedule SET last_turn_ended_at = :now WHERE business_id = :b"), {"now": now, "b": bid})
             await _event(s, now, bid, tid, "TURN_" + st.upper(), reason=why, used_s=used)
         out["yielded"] = len(done)
-        # 3. enforce: budget used up, admin hold, block, slot window over, nothing left to do -> ask the turn to drain
-        drain = (await s.execute(text(f"""UPDATE execution_turns t SET status = 'draining', reason = CASE
+        # 2b. a draining turn that outlived its bounded drain loses its leases: rows go back to the queue under a new fencing generation,
+        #     so the old worker can neither renew nor commit (no retry is consumed)
+        fenced = (await s.execute(text("""UPDATE crawl_queue q SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL, lease_gen = q.lease_gen + 1
+                WHERE q.status IN ('leased','running') AND q.business_id IN (SELECT t.business_id FROM execution_turns t WHERE t.status = 'draining'
+                      AND t.drain_started_at <= CAST(:now AS timestamptz) - make_interval(secs => CAST(:dd AS double precision)))
+                RETURNING q.business_id"""), {"now": now, "dd": settings.scheduler_drain_seconds})).scalars().all()
+        for bid in set(fenced):
+            await _event(s, now, bid, None, "LEASES_FENCED", rows=fenced.count(bid))
+        out["fenced"] = len(fenced)
+        # 3. exclusive priority: at most one owner; everybody else is told to drain
+        owner = await _resolve_exclusive(s, now, out)
+        # 4. enforce: budget used up, admin hold, block, slot window over, exclusive owner elsewhere, nothing left to do -> ask the turn to drain
+        drain = (await s.execute(text(f"""UPDATE execution_turns t SET status = 'draining', drain_started_at = :now, reason = CASE
                   WHEN EXISTS (SELECT 1 FROM business_schedule bs WHERE bs.business_id = t.business_id AND bs.held) THEN 'ADMIN_PAUSED'
                   WHEN {BLOCKED.format(slot='t.slot_id')} THEN 'ADMIN_BLOCKED'
                   WHEN {SLOT_STALE} THEN 'SCHEDULE_WAIT'
+                  WHEN CAST(:owner AS integer) IS NOT NULL AND t.business_id <> CAST(:owner AS integer) THEN 'EXCLUSIVE'
+                  WHEN {HANDOFF} THEN 'HANDOFF'
                   WHEN t.used_s >= t.budget_s THEN 'TIME_SLICE_EXPIRED'
                   ELSE 'IDLE' END
                 WHERE status = 'active' AND (
@@ -110,34 +169,128 @@ async def tick(sf, settings: Settings, now: datetime | None = None) -> dict:
                   OR EXISTS (SELECT 1 FROM business_schedule bs WHERE bs.business_id = t.business_id AND bs.held)
                   OR {BLOCKED.format(slot='t.slot_id')}
                   OR {SLOT_STALE}
-                  OR NOT {HAS_WORK.format(b='t.business_id')})
-                RETURNING t.id, t.business_id, t.reason"""), {"now": now, "keen_ok": keen_ok})).all()
+                  OR (CAST(:owner AS integer) IS NOT NULL AND t.business_id <> CAST(:owner AS integer))
+                  OR {HANDOFF}
+                  OR (t.business_id IS DISTINCT FROM CAST(:owner AS integer) AND NOT {HAS_WORK.format(b='t.business_id')}))  -- the owner waits, it never idles out
+                RETURNING t.id, t.business_id, t.reason"""), {"now": now, "keen_ok": keen_ok, "owner": owner})).all()
         for tid, bid, why in drain:
             await _event(s, now, bid, tid, "DRAIN_REQUESTED", reason=why)
         out["draining"] = len(drain)
-        # 4. hand out free capacity: priority first, then least-recently-served (round-robin among equals)
+        # 5. hand out free capacity: the exclusive owner alone, else priority first, then least-recently-served (round-robin among equals)
         if not (await s.execute(text(f"SELECT {BLOCKED.format(slot='NULL')}"), {"now": now})).scalar_one():
-            await _allocate(s, settings, now, out, keen_ok)
+            if owner is not None:
+                await _allocate_owner(s, settings, now, out, owner, grace)
+            else:
+                await _allocate(s, settings, now, out, keen_ok)
     if any(out.values()):
         log(logger, "scheduler tick", **out)
     return out
 
 
-async def _allocate(s, settings: Settings, now: datetime, out: dict, keen_ok: bool) -> None:
-    held = (await s.execute(text("SELECT count(*) FROM execution_turns WHERE status IN ('active','draining')"))).scalar_one()
-    cands = (await s.execute(text(f"""
-        SELECT bs.business_id, bs.priority, t.id AS paused_turn FROM business_schedule bs
-        LEFT JOIN execution_turns t ON t.business_id = bs.business_id AND t.status = 'paused'
-        WHERE NOT bs.held AND NOT EXISTS (SELECT 1 FROM execution_turns a WHERE a.business_id = bs.business_id AND a.status IN ('active','draining'))
-          AND {HAS_WORK.format(b='bs.business_id')}
-        ORDER BY bs.priority DESC, bs.last_turn_ended_at NULLS FIRST, bs.business_id"""), {"now": now, "keen_ok": keen_ok})).all()
-    if not cands:
-        return
+async def _resolve_exclusive(s, now: datetime, out: dict) -> int | None:
+    """Persisted single owner (business_schedule.exclusive_since, unique partial index). Order of requests: priority DESC, priority_set_at, business_id.
+    The owner keeps ownership until it finishes, fails, exhausts its budget, is held/cleared, or a STRICTLY higher priority arrives (safe handoff)."""
+    cur = (await s.execute(text(f"""SELECT bs.business_id, bs.priority, bs.held, bs.priority_done_at, {SCHED_OK} AS sched_ok, {OWNER_DONE} AS done, {OWNER_FAILED} AS failed,
+              coalesce((SELECT t.used_s >= t.budget_s FROM execution_turns t WHERE t.business_id = bs.business_id AND t.status IN ('active','draining')), false) AS over
+            FROM business_schedule bs WHERE bs.exclusive_since IS NOT NULL"""), {"now": now})).one_or_none()
+    keep = cur
+    if cur is not None:
+        why, spent = None, False
+        if cur.held:
+            why = "HELD"
+        elif cur.priority <= 0 or cur.priority_done_at is not None:
+            why = "CLEARED"
+        elif cur.failed:
+            why, spent = "FAILED", True
+        elif cur.done:
+            why, spent = "COMPLETED", True
+        elif cur.over:
+            why, spent = "BUDGET", True
+        elif not cur.sched_ok:
+            why = "SCHEDULE_WAIT"
+        if why:
+            await s.execute(text("UPDATE business_schedule SET exclusive_since = NULL, priority_done_at = CASE WHEN :spent THEN CAST(:now AS timestamptz) ELSE priority_done_at END "
+                                 "WHERE business_id = :b"), {"spent": spent, "now": now, "b": cur.business_id})
+            if spent or why == "CLEARED":  # its own turn yields too (a finished/cleared priority must not keep its seat from the others)
+                await s.execute(text("UPDATE execution_turns SET status = 'draining', drain_started_at = :now, reason = :r WHERE business_id = :b AND status = 'active'"),
+                                {"now": now, "b": cur.business_id, "r": "PRIORITY_DONE" if spent else "PRIORITY_CLEARED"})
+            await _event(s, now, cur.business_id, None, "PRIORITY_RELEASED", reason=why)
+            out["exclusive"] += 1
+            keep = None
+    best = (await s.execute(text(f"""SELECT bs.business_id, bs.priority FROM business_schedule bs
+            WHERE bs.priority > 0 AND bs.priority_done_at IS NULL AND NOT bs.held AND {SCHED_OK}
+            ORDER BY bs.priority DESC, bs.priority_set_at NULLS LAST, bs.business_id LIMIT 1"""), {"now": now})).one_or_none()
+    if keep is not None and (best is None or best.priority <= keep.priority or best.business_id == keep.business_id):
+        return keep.business_id
+    if best is None:
+        return None
+    if keep is not None:  # handoff: the old owner stays valid but queued (done_at untouched); its turn drains safely as a non-owner
+        await s.execute(text("UPDATE business_schedule SET exclusive_since = NULL WHERE business_id = :b"), {"b": keep.business_id})
+        await _event(s, now, keep.business_id, None, "PRIORITY_HANDOFF", to_business_id=best.business_id)
+    await s.execute(text("UPDATE business_schedule SET exclusive_since = :now WHERE business_id = :b"), {"now": now, "b": best.business_id})
+    await _event(s, now, best.business_id, None, "PRIORITY_GRANTED", priority=best.priority)
+    out["exclusive"] += 1
+    return best.business_id
+
+
+async def _slots(s, now: datetime):
     slots = (await s.execute(text(f"""SELECT sl.id, sl.capacity, sl.starts_at <= :now AND sl.ends_at > :now AS open_now,
               {BLOCKED.format(slot='sl.id')} AS blocked, (SELECT count(*) FROM execution_turns x WHERE x.slot_id = sl.id AND x.status IN ('active','draining')) AS running,
               ARRAY(SELECT a.business_id FROM slot_assignments a WHERE a.slot_id = sl.id) AS members
             FROM schedule_slots sl WHERE sl.ends_at > :now ORDER BY sl.starts_at, sl.id"""), {"now": now})).all()
-    running = {r.id: r.running for r in slots}
+    return slots, {r.id: r.running for r in slots}
+
+
+async def _grant(s, settings: Settings, now: datetime, out: dict, bid: int, slot_id, paused_turn) -> None:
+    if paused_turn:
+        await s.execute(text("""UPDATE execution_turns SET status = 'active', reason = NULL, slot_id = :sl, resumed_at = :now, last_accounted_at = :now, drain_started_at = NULL
+                                WHERE id = :t"""), {"sl": slot_id, "now": now, "t": paused_turn})
+        await _event(s, now, bid, paused_turn, "TURN_RESUMED")
+        out["resumed"] += 1
+    else:
+        tid = (await s.execute(text("""INSERT INTO execution_turns (business_id, slot_id, status, budget_s, started_at, last_accounted_at)
+                                       VALUES (:b, :sl, 'active', :bud, :now, :now) RETURNING id"""),
+                               {"b": bid, "sl": slot_id, "bud": settings.scheduler_turn_seconds, "now": now})).scalar_one()
+        await _event(s, now, bid, tid, "TURN_STARTED", budget_s=settings.scheduler_turn_seconds, slot_id=slot_id)
+        out["started"] += 1
+
+
+async def _allocate_owner(s, settings: Settings, now: datetime, out: dict, owner: int, grace: float) -> None:
+    """Exclusive owner: starts/resumes only when NO other business has a running/draining turn or an unfenced in-flight lease (safe handoff).
+    Capacity is irrelevant: it is the only business allowed to run."""
+    mine = (await s.execute(text("SELECT id, status FROM execution_turns WHERE business_id = :b AND status IN ('active','draining','paused')"), {"b": owner})).one_or_none()
+    if mine is not None and mine.status in ("active", "draining"):
+        return
+    others = (await s.execute(text("SELECT count(*) FROM execution_turns WHERE status IN ('active','draining') AND business_id <> :b"), {"b": owner})).scalar_one()
+    foreign = (await s.execute(text(f"""SELECT count(*) FROM crawl_queue q WHERE q.business_id <> :b AND q.status IN ('leased','running') AND q.lease_expires_at {_LIVE}"""),
+                               {"b": owner, "now": now, "grace": grace})).scalar_one()
+    if others or foreign:
+        return  # handoff in progress: the old turns are draining, the owner starts the moment they are quiescent
+    slots, running = await _slots(s, now)
+    assigned = set((await s.execute(text("SELECT DISTINCT business_id FROM slot_assignments"))).scalars().all())
+    slot_id = None
+    own = [sl for sl in slots if owner in sl.members]
+    if own:
+        ok = [sl for sl in own if sl.open_now and not sl.blocked]
+        if not ok:
+            return
+        slot_id = ok[0].id
+    elif owner in assigned:
+        return
+    await _grant(s, settings, now, out, owner, slot_id, mine.id if mine else None)
+
+
+async def _allocate(s, settings: Settings, now: datetime, out: dict, keen_ok: bool) -> None:
+    held = (await s.execute(text("SELECT count(*) FROM execution_turns WHERE status IN ('active','draining')"))).scalar_one()
+    cands = (await s.execute(text(f"""
+        SELECT bs.business_id, {eff_priority('bs')} AS priority, t.id AS paused_turn FROM business_schedule bs
+        LEFT JOIN execution_turns t ON t.business_id = bs.business_id AND t.status = 'paused'
+        WHERE NOT bs.held AND NOT EXISTS (SELECT 1 FROM execution_turns a WHERE a.business_id = bs.business_id AND a.status IN ('active','draining'))
+          AND {HAS_WORK.format(b='bs.business_id')}
+        ORDER BY {eff_priority('bs')} DESC, bs.last_turn_ended_at NULLS FIRST, bs.business_id"""), {"now": now, "keen_ok": keen_ok})).all()
+    if not cands:
+        return
+    slots, running = await _slots(s, now)
     assigned = set((await s.execute(text("SELECT DISTINCT business_id FROM slot_assignments"))).scalars().all())  # includes ended slots
     waiting = []  # eligible but no capacity: candidates for preemption
     slot_waiting = []  # eligible, assigned, but every open slot of theirs is full: candidates for in-slot preemption
@@ -157,17 +310,7 @@ async def _allocate(s, settings: Settings, now: datetime, out: dict, keen_ok: bo
         if held >= settings.scheduler_max_active_businesses:
             waiting.append((bid, prio))
             continue
-        if paused_turn:
-            await s.execute(text("""UPDATE execution_turns SET status = 'active', reason = NULL, slot_id = :sl, resumed_at = :now, last_accounted_at = :now
-                                    WHERE id = :t"""), {"sl": slot_id, "now": now, "t": paused_turn})
-            await _event(s, now, bid, paused_turn, "TURN_RESUMED")
-            out["resumed"] += 1
-        else:
-            tid = (await s.execute(text("""INSERT INTO execution_turns (business_id, slot_id, status, budget_s, started_at, last_accounted_at)
-                                           VALUES (:b, :sl, 'active', :bud, :now, :now) RETURNING id"""),
-                                   {"b": bid, "sl": slot_id, "bud": settings.scheduler_turn_seconds, "now": now})).scalar_one()
-            await _event(s, now, bid, tid, "TURN_STARTED", budget_s=settings.scheduler_turn_seconds, slot_id=slot_id)
-            out["started"] += 1
+        await _grant(s, settings, now, out, bid, slot_id, paused_turn)
         held += 1
         if slot_id:
             running[slot_id] += 1
@@ -175,8 +318,8 @@ async def _allocate(s, settings: Settings, now: datetime, out: dict, keen_ok: bo
     if not waiting and not slot_waiting:
         return
     inflight = (await s.execute(text("SELECT count(*) FROM execution_turns WHERE status = 'draining'"))).scalar_one()  # will free capacity by itself
-    victims = (await s.execute(text("""SELECT t.id, t.business_id, t.slot_id, bs.priority FROM execution_turns t JOIN business_schedule bs USING (business_id)
-                                       WHERE t.status = 'active' ORDER BY bs.priority, t.used_s DESC, t.id"""))).all()
+    victims = (await s.execute(text(f"""SELECT t.id, t.business_id, t.slot_id, {eff_priority('bs')} AS priority FROM execution_turns t JOIN business_schedule bs USING (business_id)
+                                       WHERE t.status = 'active' ORDER BY {eff_priority('bs')}, t.used_s DESC, t.id"""))).all()
     draining_in = {r[0]: r[1] for r in (await s.execute(text(
         "SELECT slot_id, count(*) FROM execution_turns WHERE status = 'draining' AND slot_id IS NOT NULL GROUP BY 1"))).all()}
     for bid, prio, full in slot_waiting:  # a full slot: only a lower-priority turn of that same slot is asked to drain
@@ -201,6 +344,6 @@ async def _allocate(s, settings: Settings, now: datetime, out: dict, keen_ok: bo
 
 
 async def _preempt(s, now, v, by_bid: int, by_prio: int, out: dict) -> None:
-    await s.execute(text("UPDATE execution_turns SET status = 'draining', reason = 'PREEMPTED' WHERE id = :t AND status = 'active'"), {"t": v.id})
+    await s.execute(text("UPDATE execution_turns SET status = 'draining', reason = 'PREEMPTED', drain_started_at = :n WHERE id = :t AND status = 'active'"), {"t": v.id, "n": now})
     await _event(s, now, v.business_id, v.id, "PREEMPTED", by_business_id=by_bid, by_priority=by_prio)
     out["preempted"] += 1

@@ -69,3 +69,41 @@ def crawlable_url(url: str) -> bool:
         return False
     return (p.scheme in ("http", "https") and host_is_syntactically_safe(p.hostname) and not is_adult_host(p.hostname)
             and not p.path.lower().endswith(SKIP_EXTENSIONS) and len(url) <= 2000)
+
+
+_LABEL = re.compile(r"^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
+
+
+def url_is_well_formed(url: str) -> bool:
+    """Strict syntax gate (no DNS) run on the seed and on EVERY redirect hop before any request is made: http(s) only, no
+    whitespace / control characters / backslashes, no userinfo, no percent-encoded authority, a valid port, and a host that is a
+    valid IPv4, IPv6 literal or IDNA/LDH DNS name. Private/loopback policy stays in host_is_syntactically_safe + DNS checks."""
+    if not url or len(url) > 2048 or not url.isprintable() or any(c.isspace() for c in url) or "\\" in url:
+        return False
+    try:
+        p = urlsplit(url)
+        netloc = p.netloc
+        if p.scheme.lower() not in ("http", "https") or not netloc or "@" in netloc or "%" in netloc or netloc.endswith(":"):
+            return False
+        p.port  # noqa: B018 - ValueError for a non-numeric or out-of-range port
+        host = p.hostname
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if netloc.startswith("["):
+        try:
+            return ipaddress.ip_address(host).version == 6
+        except ValueError:
+            return False
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        pass
+    try:
+        ascii_host = host.rstrip(".").encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    labels = ascii_host.split(".")
+    return 0 < len(ascii_host) <= 253 and all(_LABEL.match(x) for x in labels) and not labels[-1].isdigit()

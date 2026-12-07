@@ -109,7 +109,9 @@ async def test_preemption_pauses_only_the_minimum_and_only_for_higher_priority(s
     assert set(await turns(sf)) == set(ids[:3])  # B1-B3 running, B4 and B5 queued
     await scheduler.tick(sf, c, T0 + timedelta(seconds=5))
     assert {r.status for r in (await turns(sf)).values()} == {"active"}  # equal priority never interrupts
-    await prio(sf, ids[4], 10)  # B5 -> highest
+    # a positive priority is now an EXCLUSIVE request (tests/test_exclusive_priority.py); numeric preemption remains for ordinary vs demoted (negative) businesses
+    for b in ids[:4]:
+        await prio(sf, b, -10)  # B1-B4 demoted: B5 (normal) outranks them
     out = await scheduler.tick(sf, c, T0 + timedelta(seconds=10))
     assert out["preempted"] == 1  # exactly one victim, not three
     t = await turns(sf)

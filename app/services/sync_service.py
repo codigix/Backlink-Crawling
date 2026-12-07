@@ -85,6 +85,7 @@ async def _persist(sf: SessionFactory, business: Business, provider: str, sync_i
     prepared = dedup.prepare_backlinks(business.id, business.normalized_domain, res.backlinks, now)
     domains = dedup.prepare_domains(business.normalized_domain, res.domains, now)
     async with sf() as s, s.begin():
+        await bl_repo.lock_business_counters(s, business.id)  # before link-row writes: see lock_business_counters
         ins = ex = obs = 0
         if prepared.rows:
             ins, ex, obs = await bl_repo.upsert_backlinks(s, prepared.rows, sync_id=sync_id, provider=provider, now=now)

@@ -68,7 +68,7 @@ async def coordinate_once(sf: async_sessionmaker, settings: Settings, llm: LLMCl
                               AND ((b.status = 'CRAWLING' AND NOT EXISTS (SELECT 1 FROM crawl_queue q WHERE q.batch_id = b.id
                                                                           AND q.status IN ('pending','leased','running','retry_wait')))
                                    OR (b.status = 'SEARCHING' AND b.lease_expires_at < :now))))
-            ORDER BY coalesce(bs.priority, 0) DESC, st.last_batch_completed_at NULLS FIRST, st.business_id LIMIT :n"""),
+            ORDER BY (CASE WHEN bs.priority_done_at IS NULL THEN coalesce(bs.priority, 0) ELSE 0 END) DESC, st.last_batch_completed_at NULLS FIRST, st.business_id LIMIT :n"""),
                                  {"n": settings.coordinator_businesses_per_tick, "gate": settings.scheduler_enabled, "now": now})).all()
     actions = 0
     for bid, status, next_attempt in rows:
@@ -159,6 +159,8 @@ async def start_next_batch(sf, settings: Settings, llm, bid: int, now: datetime)
                                ready_at or now + timedelta(hours=1))
     try:
         async with sf() as s, s.begin():
+            if settings.scheduler_enabled and not await scheduler.require_active(s, bid):
+                return False  # the turn ended after the coordinator's check: no new batch
             number = ((await s.execute(select(DiscoveryBatch.batch_number).where(DiscoveryBatch.business_id == bid)
                                        .order_by(DiscoveryBatch.batch_number.desc()).limit(1))).scalar() or 0) + 1
             batch = DiscoveryBatch(business_id=bid, profile_id=prof.id, query_id=query.id, batch_number=number, status="SEARCH_PENDING",
@@ -225,6 +227,8 @@ async def run_search(sf, settings: Settings, keenable: KeenableClient | None, ba
     if keenable is None:
         return False
     async with sf() as s, s.begin():  # atomic claim: only one worker searches a batch
+        if settings.scheduler_enabled and not await scheduler.require_active(s, batch.business_id):
+            return False  # the turn ended after the coordinator's check: no Keenable request
         claimed = (await s.execute(update(DiscoveryBatch).where(DiscoveryBatch.id == batch.id, DiscoveryBatch.status == "SEARCH_PENDING")
                                    .values(status="SEARCHING", started_at=now, lease_expires_at=now + timedelta(seconds=settings.search_lease_seconds))
                                    .returning(DiscoveryBatch.id))).scalar_one_or_none()

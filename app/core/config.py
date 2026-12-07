@@ -146,6 +146,7 @@ class Settings(BaseSettings):
     scheduler_max_active_businesses: int = Field(10, validation_alias="SCHEDULER_MAX_ACTIVE_BUSINESSES")  # businesses holding a turn at once
     scheduler_turn_seconds: float = Field(10800.0, validation_alias="SCHEDULER_TURN_SECONDS")  # 3 h of active time per turn
     scheduler_max_accrual_gap_seconds: float = 900.0  # one accounting step never charges more (downtime is not execution time)
+    scheduler_drain_seconds: float = Field(120.0, gt=0, validation_alias="SCHEDULER_DRAIN_SECONDS")  # in-flight work of a yielding business may renew leases this long; then it is fenced
     scheduler_timezone: str = Field("UTC", validation_alias="SCHEDULER_TIMEZONE")  # for naive datetimes sent to the admin API
     auth_key: SecretStr | None = Field(None, validation_alias="AUTH_KEY")  # unset = API open (local/tests); set = every route needs header X-API-Key
     scheduler_admin_token: SecretStr | None = Field(None, validation_alias="SCHEDULER_ADMIN_TOKEN")  # unset = admin routes refuse everything

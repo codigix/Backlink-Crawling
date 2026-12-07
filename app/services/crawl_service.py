@@ -399,6 +399,7 @@ async def record_attempt(sf: async_sessionmaker, job: Job, *, worker_id: str, no
 async def finalize_business(sf: async_sessionmaker, settings: Settings, business_id: int, now: datetime) -> None:
     """Once per batch per business (not per page): rebuild referring domains + counters, flag sitewide links."""
     async with sf() as s, s.begin():
+        await repo.lock_business_counters(s, business_id)
         await repo.refresh_sitewide(s, business_id, settings.crawlee_sitewide_threshold)
         await repo.refresh_aggregates(s, business_id, now)
     log(logger, "business_aggregates_refreshed", business_id=business_id)  # a batch's counters only; NOT the end of the pipeline

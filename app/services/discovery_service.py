@@ -38,6 +38,8 @@ async def claim_job(sf: async_sessionmaker, worker_id: str, settings: Settings, 
     """Atomic claim (SKIP LOCKED). A 'running' job whose lease expired (worker died) is claimable again."""
     now = now or utcnow()
     async with sf() as s, s.begin():
+        if settings.scheduler_enabled:
+            await scheduler.lock_active_turns(s)  # the gate below is evaluated against turns that cannot change until this claim commits
         sub = select(PipelineRun.id).where(
             ((PipelineRun.status == "queued") & (PipelineRun.run_after <= now)) |
             ((PipelineRun.status == "running") & (PipelineRun.lease_expires_at < now)))

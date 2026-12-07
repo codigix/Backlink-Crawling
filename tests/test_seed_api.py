@@ -71,3 +71,76 @@ def test_parse_seed():
     assert parse_seed("https://a.com/p?x=1")[1] is False
     with pytest.raises(ValueError):
         parse_seed("javascript:alert(1)")
+
+
+# ---- GMB exclusion (seed ingestion only) ----
+from app.services import seed_service  # noqa: E402
+from app.utils.gmb import is_gmb_destination, is_gmb_share_candidate  # noqa: E402
+
+GMB = ["https://share.google/VnL1zMYYWXcvRLm12", "https://share.google/PtMV6gL2kU7GJekZ", "https://share.google/HOIssKQhlLqNP86nx",
+       "https://share.google/hvOAlBFKxtumTH3qH", "https://share.google/x4mggPXWwwg86GjKNkN"]
+
+
+def _resolver(monkeypatch, final, outcome="resolved"):
+    calls = []
+
+    async def fake(url, *a, **k):
+        calls.append(url)
+        return [], (final if outcome == "resolved" else None), outcome
+    monkeypatch.setattr(seed_service, "resolve_redirects", fake)
+    return calls
+
+
+async def test_confirmed_gmb_share_links_rejected_and_never_queued(make_client, sf, monkeypatch):
+    _resolver(monkeypatch, "https://www.google.com/maps/place/Foo/@1,2,3z")
+    c = make_client([FakeProvider()])
+    r = await c.post(URL, json={"target_domain": "codigix.co", "seed_urls": [*GMB, "https://example.com/about-us"]})
+    assert r.status_code == 202 and r.json()["seeds_queued"] == 1
+    assert [x["reason"] for x in r.json()["seeds_rejected"]] == ["excluded_gmb_link"] * 5
+    assert await scalar(sf, "select count(*) from crawl_queue where url like '%share.google%'") == 0
+    assert await scalar(sf, "select count(*) from crawl_queue") == 1
+
+
+async def test_all_gmb_is_422_and_nothing_stored(make_client, sf, monkeypatch):
+    _resolver(monkeypatch, "https://g.page/foo")
+    r = await make_client([FakeProvider()]).post(URL, json={"target_domain": "codigix.co", "seed_urls": GMB})
+    assert r.status_code == 422
+    assert await scalar(sf, "select count(*) from crawl_queue") == 0
+
+
+@pytest.mark.parametrize("final,outcome", [("https://example.org/page", "resolved"), (None, "unresolved:blocked_host")])
+async def test_unrelated_or_unresolved_share_google_not_rejected(make_client, sf, monkeypatch, final, outcome):
+    _resolver(monkeypatch, final, outcome)
+    r = await make_client([FakeProvider()]).post(URL, json={"target_domain": "codigix.co", "seed_urls": [GMB[0]]})
+    assert r.status_code == 202 and r.json()["seeds_rejected"] == []  # never labelled GMB either way
+    if outcome == "resolved":  # confirmed ordinary destination: admitted as before
+        assert r.json()["seeds_queued"] == 1 and await scalar(sf, "select count(*) from crawl_queue") == 1
+    else:  # unresolved: not GMB, but not safe to crawl either: held for re-verification, original URL and reason kept
+        assert r.json()["seeds_queued"] == 0 and r.json()["seeds_pending_verification"] == [{"seed": GMB[0], "reason": outcome}]
+        assert await scalar(sf, "select count(*) from crawl_queue") == 0
+        assert await scalar(sf, "select concat_ws('|', url, reason, status, attempts) from pending_seed_verifications") == f"{GMB[0]}|{outcome}|pending|1"
+
+
+async def test_other_google_urls_not_filtered_and_not_resolved(make_client, sf, monkeypatch):
+    calls = _resolver(monkeypatch, "https://www.google.com/maps/x")
+    seeds = ["https://www.google.com/search?q=codigix", "https://maps.google.com/", "https://sites.google.com/view/foo", "https://example.com/x"]
+    r = await make_client([FakeProvider()]).post(URL, json={"target_domain": "codigix.co", "seed_urls": seeds})
+    assert r.status_code == 202 and r.json()["seeds_queued"] == 4 and calls == []
+
+
+def test_gmb_helpers():
+    assert all(is_gmb_share_candidate(u) for u in GMB)
+    assert not is_gmb_share_candidate("https://share.google/") and not is_gmb_share_candidate("https://google.com/maps")
+    assert is_gmb_destination("https://www.google.com/maps/place/x") and is_gmb_destination("https://g.page/foo")
+    assert not is_gmb_destination("https://www.google.com/search?q=x") and not is_gmb_destination("https://example.com/maps")
+
+
+def test_page_with_gmb_link_keeps_other_outlinks():
+    from app.crawler.extractor import PageExtract, OutLink
+    from app.core.config import Settings
+    from app.services.crawl_service import Job, select_outlinks
+    ex = PageExtract(source_url="https://example.com/about-us"); ex.outlinks = [OutLink("https://share.google/xxxxx", ""), OutLink("https://other.com/a", "")]
+    job = Job(id=1, business_id=1, url="https://example.com/about-us", depth=0, provider="seed", retry_count=0, render_js=False,
+              target_domain="codigix.co", keywords=[])
+    got = [i.url for i in select_outlinks(ex, job, Settings(), "example.com", 1)]
+    assert "https://other.com/a" in got
