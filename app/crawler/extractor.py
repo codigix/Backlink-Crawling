@@ -7,6 +7,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 from bs4 import BeautifulSoup, Tag
 
+from app.crawler.page_quality import is_js_shell
 from app.crawler.pubdate import PublishedDate, extract_published
 from app.utils.domain_normalizer import registered_domain_of
 from app.utils.fingerprint import clean_url, normalize_anchor, occurrence_key, url_key
@@ -79,6 +80,7 @@ class PageExtract:
     outlinks: list[OutLink] = field(default_factory=list)
     text_length: int = 0
     needs_js: bool = False
+    redirect_candidates_truncated: bool = False  # more shortener/wrapper links than MAX_REDIRECT_CANDIDATES: the rest were not resolved
 
 
 def classify_rel(rel) -> tuple[list[str], bool, bool, bool, bool]:
@@ -181,7 +183,9 @@ def extract_page(soup: BeautifulSoup, page_url: str, target_domain: "str | set[s
         out.anchors_total += 1
         anchor = " ".join(a.get_text(" ", strip=True).split()) or (a.get("alt") or "").strip() or None
         is_target = is_target_business_link(target, targets)
-        candidate = not is_target and len(out.redirect_candidates) < MAX_REDIRECT_CANDIDATES and not self_is_target             and is_redirect_candidate(target, targets)
+        candidate = not is_target and not self_is_target and is_redirect_candidate(target, targets)
+        if candidate and len(out.redirect_candidates) >= MAX_REDIRECT_CANDIDATES:  # cap reached: not resolved, and the page is flagged so nothing is read as absent
+            out.redirect_candidates_truncated, candidate = True, False
         if not is_target and not candidate:
             key = url_key(target)
             if key not in seen_out:
@@ -223,9 +227,7 @@ def extract_page(soup: BeautifulSoup, page_url: str, target_domain: "str | set[s
             link.siblings = len(group)
             out.backlinks.append(link)
 
-    scripts = len(soup.find_all("script"))
-    out.needs_js = out.text_length < 300 and len(out.outlinks) + len(out.backlinks) < 5 and (
-        scripts >= 3 or soup.find(id=re.compile("^(root|app|__next|__nuxt)$")) is not None)
+    out.needs_js = is_js_shell(soup, out.text_length, len(out.outlinks) + len(out.backlinks))
     return out
 
 

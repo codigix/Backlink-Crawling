@@ -75,3 +75,8 @@ class BacklinkRecord(Base, Timestamps):
     redirect_chain: Mapped[list | None] = mapped_column(JSONB)  # set when the link reaches us through a redirect
     first_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # first confirmed present
     last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # last real check attempt
+    # --- removal confirmation (migration 0027): 'lost' needs crawlee_confirm_misses clean misses, spaced apart ---
+    miss_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # consecutive clean misses; reset when the link is seen again
+    first_missed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # first miss of the current streak (NULL = no streak)
+    last_missed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_verification_result: Mapped[str | None] = mapped_column(String(16))  # present | absent_pending | absent | unknown

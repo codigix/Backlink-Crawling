@@ -156,6 +156,11 @@ async def test_missing_target_backlink_and_lost_link_verification(sf, web):
         await s.execute(__import__("sqlalchemy").text("UPDATE crawl_queue SET next_crawl_at = now() - interval '1 day'"))
     await drain(worker)  # due re-crawl: same queue row goes pending again, page loads fine, link is gone
     assert await scalar(sf, "select count(*) from crawl_queue") == 1
+    assert await scalar(sf, "select status from backlink_records") == "active"  # one clean miss: pending confirmation, not lost
+    async with sf() as s, s.begin():  # the confirming check, an independent observation (previous miss > 24 h old)
+        await s.execute(__import__("sqlalchemy").text("UPDATE backlink_records SET last_missed_at = last_missed_at - interval '2 days'"))
+        await s.execute(__import__("sqlalchemy").text("UPDATE crawl_queue SET next_crawl_at = now() - interval '1 minute'"))
+    await drain(worker)
     assert await scalar(sf, "select status from backlink_records") == "lost"
     assert await scalar(sf, "select count(*) from backlink_records") == 1  # history kept, nothing deleted
 

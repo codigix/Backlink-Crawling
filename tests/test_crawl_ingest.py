@@ -1,5 +1,5 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from bs4 import BeautifulSoup
 from sqlalchemy import text
@@ -38,8 +38,8 @@ async def make_job(sf, business_id: int, url: str = SRC, depth: int = 0) -> svc.
                    render_js=False, target_domain="codigix.co", keywords=["seo"], lease_gen=row.lease_gen)
 
 
-async def store(sf, job, ex, status=200):
-    return await svc.store_page(sf, settings(), job, requested_url=job.url, ex=ex, status=status, worker_id="w1", now=NOW)
+async def store(sf, job, ex, status=200, now=NOW, **kw):
+    return await svc.store_page(sf, settings(), job, requested_url=job.url, ex=ex, status=status, worker_id="w1", now=now, **kw)
 
 
 async def test_crawler_and_api_provider_share_one_canonical_record(sf):
@@ -95,9 +95,12 @@ async def test_lost_link_only_after_successful_check_of_a_confirmed_link(sf):
     await svc.store_failure(sf, settings(), await make_job(sf, bid), requested_url=SRC, outcome="http_transient", status=500, error="HTTP 500", worker_id="w1", now=NOW)
     assert await scalar(sf, "select status from backlink_records") == "active"
     assert await scalar(sf, "select count(*) from backlink_verifications where result = 'unknown'") == 1
-    # page loads fine but the link is gone -> LOST
+    # page loads fine but the link is gone: ONE clean miss is only pending confirmation; the independent second one (>= 24 h later) confirms LOST
     res = await store(sf, await make_job(sf, bid), page("<p>nothing here</p>"))
     assert res["absent"] == 1
+    assert await scalar(sf, "select status from backlink_records") == "active"
+    assert await scalar(sf, "select count(*) from backlink_verifications where result = 'absent'") == 0
+    await store(sf, await make_job(sf, bid), page("<p>nothing here</p>"), now=NOW + timedelta(hours=25))
     assert await scalar(sf, "select status from backlink_records") == "lost"
     assert await scalar(sf, "select count(*) from backlink_verifications where result = 'absent'") == 1
     # it comes back -> ACTIVE again, still one row

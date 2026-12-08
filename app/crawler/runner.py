@@ -22,6 +22,7 @@ from crawlee.storage_clients import MemoryStorageClient
 from app.core.config import Settings
 from app.core.logging import log
 from app.crawler.extractor import add_resolved_redirect, extract_page, is_redirect_candidate, reg_domain_of_url
+from app.crawler.page_quality import validate_page
 from app.crawler.pubdate import extract_published
 from app.crawler import throttle
 from app.crawler.redirects import UA, resolve_redirects
@@ -188,7 +189,7 @@ class BatchRunner:
         self.stats["interrupted" if ok else "stale"] += 1
 
     async def _success(self, job: svc.Job, final_url: str, status: int, soup: BeautifulSoup, audit: dict | None = None,
-                       html_for_dates: bool = True) -> None:
+                       html_for_dates: bool = True, raw: tuple[int | None, int | None] = (None, None)) -> None:
         now = utcnow()
         audit = dict(audit or {})
         ex = extract_page(soup, final_url, job.targets, now)
@@ -204,14 +205,21 @@ class BatchRunner:
                     self.done.add(job.id)
                     self.stats["stale"] += 1
                 return
-            audit["page_state"], audit["failure_category"] = "JS_RENDER_REQUIRED", "js_required"  # static result kept, reason recorded
+        # Is this the real source page? A shell the renderer could not (or was not allowed to) resolve, a challenge / login / consent /
+        # soft-404 page or a cut-off body is stored as 'unknown': found links still count, a missing link never does.
+        quality = validate_page(soup, text_length=ex.text_length, anchors=ex.anchors_total, needs_js=ex.needs_js,
+                                declared_length=raw[0], body_length=raw[1])
+        if quality:
+            audit["page_state"], audit["failure_category"] = quality, svc._QUALITY_CATEGORY[quality]
         await throttle.record_success(self.sf, throttle.domain_key(job.url), now)
         others = self._other_business_extracts(soup, ex, job, final_url, now)  # same page, links to the other tracked businesses
         redirects = await self._resolve_redirects(ex, job, others)
         if redirects:
             audit["redirect_chain"] = redirects
+        uncertain = any(r["outcome"] != "resolved" for r in redirects)  # some shortener / wrapper link on this page is still unknown
         res = await svc.store_page(self.sf, self.settings, job, requested_url=job.url, ex=ex, status=status,
-                                   worker_id=self.worker_id, now=now, audit=audit, others={b: o for b, o in others.items() if o.backlinks})
+                                   worker_id=self.worker_id, now=now, audit=audit, others={b: o for b, o in others.items() if o.backlinks},
+                                   quality=quality, redirect_uncertain=uncertain)
         self.done.add(job.id)
         if res.get("stale"):
             self.stats["stale"] += 1
@@ -253,9 +261,11 @@ class BatchRunner:
         target domain become backlinks of THAT business."""
         subjects = [(job.targets, ex), *((job.others[b], o) for b, o in (others or {}).items())]
         if not any(e.redirect_candidates for _, e in subjects):
-            return []
+            return [{"link": None, "outcome": "unresolved:candidate_limit", "chain": [], "target_match": False}] if ex.redirect_candidates_truncated else []
         out = []
         cache: dict[str, tuple] = {}
+        if ex.redirect_candidates_truncated:  # processing was limited: recorded, and read as 'unknown' for redirect-derived links
+            out.append({"link": None, "outcome": "unresolved:candidate_limit", "chain": [], "target_match": False})
 
         async def gate(u: str):  # same robots + throttle policy as the crawler, per hop and per origin
             return await throttle.page_gate(self.sf, self.settings, u) if self.settings.crawlee_respect_robots_txt else None
@@ -337,12 +347,19 @@ class BatchRunner:
         status = ctx.http_response.status_code
         ctype = (ctx.http_response.headers.get("content-type") or "").lower()
         final = ctx.request.loaded_url or ctx.request.url
-        audit = self._fetch_audit(ctx.request.unique_key, ctype, final, len(str(ctx.soup)))
+        audit = {**self._fetch_audit(ctx.request.unique_key, ctype, final, len(str(ctx.soup))), "renderer": "HTTP"}
         if status >= 400:
             return await self._http_error(job, status, ctx.http_response.headers, audit)
         if ctype and "html" not in ctype:
             return await self._failure(job, "skipped", status, f"not HTML: {ctype[:60]}", audit)
-        await self._success(job, final, status, ctx.soup, audit)
+        raw = (None, None)
+        try:  # truncation check: only when the body is not content-encoded (then Content-Length is the body length)
+            hdr = ctx.http_response.headers
+            if hdr.get("content-length", "").isdigit() and not hdr.get("content-encoding") and "chunked" not in (hdr.get("transfer-encoding") or ""):
+                raw = (int(hdr["content-length"]), len(await ctx.http_response.read()))
+        except Exception:  # noqa: BLE001 - best effort; no evidence means no truncation verdict
+            raw = (None, None)
+        await self._success(job, final, status, ctx.soup, audit, raw=raw)
 
     async def _on_failed(self, ctx, error: Exception) -> None:
         job = self.by_key.get(ctx.request.unique_key)

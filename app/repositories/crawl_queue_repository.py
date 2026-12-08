@@ -151,7 +151,16 @@ async def recover_and_schedule(s: AsyncSession, now: datetime, settings: Setting
         UPDATE crawl_queue SET status = 'pending', retry_count = 0, lease_owner = NULL, lease_expires_at = NULL
         WHERE status = 'completed' AND next_crawl_at <= :now
     """), {"now": now})
-    return rec.rowcount, due.rowcount
+    # Bounded re-verification of failed / blocked pages that still hold stored backlinks (a deleted or restricted source page must not keep
+    # its links 'active' forever). Goes back through the normal lease(): scheduler gate, per-domain caps, robots and throttle all still apply.
+    rev = await s.execute(text("""
+        UPDATE crawl_queue q SET status = 'pending', retry_count = 0, lease_owner = NULL, lease_expires_at = NULL,
+               reverify_count = reverify_count + 1, next_crawl_at = :now
+        WHERE q.status IN ('failed','blocked') AND q.reverify_count < :maxv
+          AND coalesce(q.last_crawled_at, q.first_discovered_at) <= CAST(:now AS timestamptz) - make_interval(secs => CAST(:days AS double precision) * 86400 * power(2, q.reverify_count))
+          AND EXISTS (SELECT 1 FROM backlink_records b WHERE b.business_id = q.business_id AND b.normalized_source_url = q.canonical_url)
+    """), {"now": now, "maxv": settings.crawlee_reverify_max, "days": settings.crawlee_reverify_days})
+    return rec.rowcount, due.rowcount + rev.rowcount
 
 
 async def lease(s: AsyncSession, worker_id: str, now: datetime, settings: Settings) -> list[CrawlQueue]:
@@ -329,7 +338,7 @@ async def requeue_for_js(s: AsyncSession, queue_id: int, worker_id: str, lease_g
 
 async def finish(s: AsyncSession, queue_id: int, *, outcome: str, http_status: int | None, error: str | None, now: datetime,
                  retry_count: int, settings: Settings, worker_id: str, lease_gen: int,
-                 retry_after: float | None = None) -> str:
+                 retry_after: float | None = None, recheck_after: timedelta | None = None, unclean: bool = False) -> str:
     """Move a queue row to its next state after an attempt and return that state.
     ok -> completed (rescheduled for re-crawl) | transient -> retry_wait with exponential backoff (or failed once
     retries are used up) | 401/403/451/robots -> blocked | 404/410/non-HTML -> skipped | other -> failed.
@@ -340,7 +349,20 @@ async def finish(s: AsyncSession, queue_id: int, *, outcome: str, http_status: i
                     "last_error": error}
     if outcome == "ok":
         values.update(status="completed", retry_count=0, next_crawl_at=now + timedelta(days=settings.crawlee_recrawl_days),
-                      last_error=None)
+                      last_error=None, dead_count=0)
+        rc = (await s.execute(select(CrawlQueue.reverify_count).where(CrawlQueue.id == queue_id))).scalar_one()
+        if recheck_after is not None:  # a clean miss awaiting its confirming observation
+            values.update(next_crawl_at=now + recheck_after, reverify_count=0)
+        elif unclean and rc < settings.crawlee_reverify_max:  # known source page we could not validate: look again, bounded + doubling
+            values.update(next_crawl_at=now + timedelta(days=settings.crawlee_reverify_days * 2 ** rc), reverify_count=rc + 1)
+        elif not unclean:
+            values.update(reverify_count=0)
+    elif outcome == "gone":  # definitive 404/410 on a page with stored backlinks: needs a confirming repeat, then terminal
+        n = (await s.execute(select(CrawlQueue.dead_count).where(CrawlQueue.id == queue_id))).scalar_one() + 1
+        if n >= settings.crawlee_confirm_misses:
+            values.update(status="skipped", dead_count=n)
+        else:
+            values.update(status="retry_wait", dead_count=n, next_crawl_at=now + timedelta(hours=settings.crawlee_confirm_interval_hours))
     elif outcome in ("timeout", "error", "http_transient"):
         n = retry_count + 1
         if n > settings.crawlee_max_retries:

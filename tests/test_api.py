@@ -81,7 +81,7 @@ async def test_delete_business_removes_all_related_data(make_client, sf):
                              ProviderResult(backlinks=[keep], received=1)])
     c, _ = await onboarded(make_client, [p])
     assert (await c.post("/discovery/onboard", json={"url": "other-site.com"})).status_code == 200  # must survive
-    r = await c.delete("/businesses/https://www.codigix.co/about")
+    r = await c.delete("/businesses/www.codigix.co")
     assert r.status_code == 202 and r.json()["deleted"] == "codigix.co" and r.json()["backlinks_deleted"] == 25
     tid = r.json()["task_id"]
     assert (await c.get(f"/businesses/delete-status/{tid}")).json()["status"] == "deleted"

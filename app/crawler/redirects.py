@@ -69,6 +69,8 @@ async def resolve_redirects(url: str, settings: Settings, client: httpx.AsyncCli
                 return chain, None, f"unresolved:{type(e).__name__}"
             chain.append({"url": cur, "status": status})
             if status not in _REDIRECTS or not loc:
+                if status in (401, 403, 429, 451) or status >= 500:  # an access / rate-limit / server answer is not the destination: unresolved, never a verdict
+                    return chain, None, f"unresolved:http_{status}"
                 return chain, cur, "resolved"
             try:
                 cur = str(httpx.URL(cur).join(loc))

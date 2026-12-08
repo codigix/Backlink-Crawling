@@ -3,7 +3,7 @@ results / status changes, newly discovered URLs, and the queue row's next state.
 import hashlib
 import re
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -175,7 +175,7 @@ def _rows_for_page(job: Job, ex: PageExtract, status: int | None, now: datetime,
                 "source_title": ex.title, "source_language": ex.language, "source_http_status": status,
                 "published_at": pub.value if pub else None, "published_date_source": pub.source if pub else None,
                 "published_date_confidence": pub.confidence if pub else None, "published_date_raw": pub.raw if pub else None,
-                "last_seen": now, "first_verified_at": now, "last_verified_at": now, "status": "active"})
+                "last_seen": now, "first_verified_at": now, "last_verified_at": now, "status": "active", "last_verification_result": "present"})
     return rows, ambiguous
 
 
@@ -190,16 +190,26 @@ async def _verification_unknown(s: AsyncSession, job: Job, keys: list[str], stat
         await s.execute(text("UPDATE backlink_records SET last_verified_at = :now WHERE id = ANY(:ids)"), {"now": now, "ids": ids})
 
 
-def page_state(outcome: str, status: int | None, error: str | None = None, *, found: int = 0, js_needed: bool = False) -> tuple[str, str | None]:
-    """-> (page_state, failure_category). A blocked or failed page is never reported as 'no target link'."""
+_QUALITY_CATEGORY = {"JS_RENDER_REQUIRED": "js_required", "CHALLENGE_PAGE": "challenge", "LOGIN_REQUIRED": "login",
+                     "CONSENT_REQUIRED": "consent", "SOFT_404": "soft_404", "CONTENT_TRUNCATED": "truncated"}
+
+
+def page_state(outcome: str, status: int | None, error: str | None = None, *, found: int = 0, js_needed: bool = False,
+               quality: str | None = None) -> tuple[str, str | None]:
+    """-> (page_state, failure_category). A blocked or failed page is never reported as 'no target link'. `quality` = the page_quality
+    verdict for a 200 page that is not a usable observation (it wins over 'no target link', never over a found link)."""
     e = (error or "").lower()
     if outcome == "ok":
         if js_needed:
-            return "JS_RENDER_REQUIRED", "js_required"
+            quality = quality or "JS_RENDER_REQUIRED"
+        if quality and not found:
+            return quality, _QUALITY_CATEGORY[quality]
         return ("TARGET_LINK_FOUND" if found else "NO_TARGET_LINK_FOUND"), None
     if "robots" in e or "skipped:" in e:
         return "ROBOTS_DISALLOWED", "robots"
-    if status == 403 or status == 451:
+    if status == 451:
+        return "HTTP_451", "legal_restriction"  # restricted: a policy answer, never evidence that the link was removed
+    if status == 403:
         return "HTTP_403", "access_denied"
     if status == 401:
         return "AUTH_REQUIRED", "access_denied"
@@ -220,6 +230,35 @@ def page_state(outcome: str, status: int | None, error: str | None = None, *, fo
     if status in (404, 410):
         return "HTTP_" + str(status), "not_found"
     return "FAILED", "other"
+
+
+async def _record_misses(s: AsyncSession, ids: list[int], now: datetime, settings: Settings) -> dict[int, tuple[str, str]]:
+    """One clean, content-validated miss for these backlinks. -> {id: (status, last_verification_result)}.
+    The miss only counts when the previous one is at least crawlee_confirm_interval_hours old (a duplicate / replayed result adds nothing,
+    so this is idempotent), and 'lost' needs crawlee_confirm_misses counted misses. Runs inside the queue-row lock held by store_*()."""
+    if not ids:
+        return {}
+    res = await s.execute(text("""
+        UPDATE backlink_records b SET
+            miss_count = CASE WHEN d.due THEN b.miss_count + 1 ELSE b.miss_count END,
+            first_missed_at = coalesce(b.first_missed_at, :now),
+            last_missed_at = CASE WHEN d.due THEN :now ELSE b.last_missed_at END,
+            status = CASE WHEN b.status = 'lost' THEN 'lost'
+                          WHEN b.status = 'active' THEN (CASE WHEN d.due AND b.miss_count + 1 >= :n THEN 'lost' ELSE 'active' END)
+                          ELSE 'unknown' END,
+            last_verification_result = CASE WHEN b.status = 'lost' OR (b.status = 'active' AND d.due AND b.miss_count + 1 >= :n)
+                                            THEN 'absent' ELSE 'absent_pending' END,
+            last_verified_at = :now, updated_at = :now
+        FROM (SELECT id, (last_missed_at IS NULL OR last_missed_at <= CAST(:now AS timestamptz) - make_interval(secs => CAST(:iv AS double precision))) AS due
+              FROM backlink_records WHERE id = ANY(:ids) ORDER BY id FOR UPDATE) d
+        WHERE b.id = d.id RETURNING b.id, b.status, b.last_verification_result"""),
+        {"now": now, "n": settings.crawlee_confirm_misses, "iv": settings.crawlee_confirm_interval_hours * 3600, "ids": sorted(ids)})
+    return {r[0]: (r[1], r[2]) for r in res}
+
+
+async def _mark_unknown(s: AsyncSession, ids: list[int], now: datetime) -> None:
+    if ids:
+        await s.execute(text("UPDATE backlink_records SET last_verification_result = 'unknown' WHERE id = ANY(:ids)"), {"ids": ids})
 
 
 def _audit_cols(audit: dict | None, job: Job, url: str) -> dict:
@@ -256,9 +295,12 @@ class _StaleLease(Exception):
 
 async def store_page(sf: async_sessionmaker, settings: Settings, job: Job, *, requested_url: str, ex: PageExtract,
                      status: int, worker_id: str, now: datetime, audit: dict | None = None,
-                     others: dict[int, PageExtract] | None = None) -> dict[str, int]:
+                     others: dict[int, PageExtract] | None = None, quality: str | None = None,
+                     redirect_uncertain: bool = False) -> dict[str, int]:
     """Persist one successfully fetched HTML page (single short transaction, no network inside). `others`: the same page's links
-    to other tracked businesses ({business_id: extract}); each is stored for ITS business."""
+    to other tracked businesses ({business_id: extract}); each is stored for ITS business. `quality`: page_quality verdict (None = a
+    usable page); only a usable page may produce a clean miss. `redirect_uncertain`: some shortener/wrapper link on this page could not be
+    resolved (or the candidate cap was hit), so a stored redirect-derived link is not provably gone."""
     keys = sorted({url_key(requested_url), url_key(ex.source_url)})
     try:
         async with sf() as s, s.begin():
@@ -268,7 +310,8 @@ async def store_page(sf: async_sessionmaker, settings: Settings, job: Job, *, re
                                    finished_at=now, outcome="ok", http_status=status, links_found=len(ex.outlinks) + len(ex.backlinks),
                                    **_audit_cols({"final_url": ex.source_url, "anchors_extracted": ex.anchors_total,
                                                   "target_links_matched": len(ex.backlinks),
-                                                  "page_state": page_state("ok", status, found=len(ex.backlinks))[0],
+                                                  "page_state": page_state("ok", status, found=len(ex.backlinks), quality=quality)[0],
+                                                  "failure_category": page_state("ok", status, found=len(ex.backlinks), quality=quality)[1],
                                                   **(audit or {})}, job, requested_url))
             s.add(attempt)
             await s.flush()
@@ -295,23 +338,26 @@ async def store_page(sf: async_sessionmaker, settings: Settings, job: Job, *, re
                         {"backlink_id": i, "attempt_id": attempt.id, "verified_at": now, "result": "present", "http_status": status}
                         for i in present_ids.values()]))
 
-            # Stored links that live on this page but were NOT found: verified absent (the page loaded fine).
+            # Stored links that live on this page but were NOT found. A usable page gives a clean miss (counted, 'lost' only after the
+            # confirming one); anything else (challenge, shell, truncated, unresolved redirect...) is 'unknown' and never counted.
             stored = (await s.execute(text(
-                "SELECT id, status, source_target_fingerprint FROM backlink_records "
+                "SELECT id, status, source_target_fingerprint, redirect_chain IS NOT NULL AS via_redirect FROM backlink_records "
                 "WHERE business_id = :b AND normalized_source_url = ANY(:k)"), {"b": job.business_id, "k": keys})).all()
-            absent = [r for r in stored if r.id not in set(present_ids.values())]
-            unclear = [r for r in absent if r.source_target_fingerprint in ambiguous]  # several links, cannot tell which
-            clear = [r for r in absent if r.source_target_fingerprint not in ambiguous]
-            if clear:
-                await s.execute(text("""UPDATE backlink_records SET last_verified_at = :now, updated_at = :now,
-                    status = CASE WHEN status = 'active' THEN 'lost' WHEN status = 'lost' THEN 'lost' ELSE 'unknown' END
-                    WHERE id = ANY(:ids)"""), {"now": now, "ids": [r.id for r in clear]})
-                await s.execute(text("SELECT gap_mark_businesses(ARRAY[CAST(:b AS integer)])"), {"b": job.business_id})  # a link may have just turned 'lost'
-            verdicts = [(r.id, "absent") for r in clear] + [(r.id, "unknown") for r in unclear]
+            found_ids = set(present_ids.values())
+            absent = [r for r in stored if r.id not in found_ids]
+            unclear = [r for r in absent if quality is not None or r.source_target_fingerprint in ambiguous  # several links, cannot tell which
+                       or (redirect_uncertain and r.via_redirect)]
+            clear = [r for r in absent if r not in unclear]
+            outcome_of = await _record_misses(s, [r.id for r in clear], now, settings)
+            if any(r.status == "active" and outcome_of[r.id][0] == "lost" for r in clear):
+                await s.execute(text("SELECT gap_mark_businesses(ARRAY[CAST(:b AS integer)])"), {"b": job.business_id})  # a link just turned 'lost'
+            await _mark_unknown(s, [r.id for r in unclear], now)
+            verdicts = [(r.id, "absent" if outcome_of[r.id][1] == "absent" else "unknown") for r in clear] + [(r.id, "unknown") for r in unclear]
             if verdicts:
                 await s.execute(pg_insert(BacklinkVerification).values([
                     {"backlink_id": i, "attempt_id": attempt.id, "verified_at": now, "result": res, "http_status": status}
                     for i, res in verdicts]))
+            pending = any(v[1] == "absent_pending" for v in outcome_of.values())
 
             other_links = other_inserted = 0
             for obid, ox in (others or {}).items():
@@ -322,7 +368,9 @@ async def store_page(sf: async_sessionmaker, settings: Settings, job: Job, *, re
             _, new_urls = await queue.enqueue(s, job.business_id, items, now, settings)
             attempt.backlinks_found, attempt.new_urls_queued, attempt.backlinks_inserted = len(rows), new_urls, inserted
             final = await queue.finish(s, job.id, outcome="ok", http_status=status, error=None, now=now, retry_count=job.retry_count,
-                                       settings=settings, worker_id=worker_id, lease_gen=job.lease_gen)
+                                       settings=settings, worker_id=worker_id, lease_gen=job.lease_gen,
+                                       recheck_after=timedelta(hours=settings.crawlee_confirm_interval_hours) if pending else None,
+                                       unclean=bool(unclear))
             if final == "stale":
                 raise _StaleLease
     except _StaleLease:
@@ -339,7 +387,7 @@ def classify_http(status: int | None, error: str | None) -> str:
     if status in (401, 403, 451):
         return "blocked"
     if status in (404, 410):
-        return "skipped"
+        return "gone"
     if status == 429 or status >= 500:
         return "http_transient"
     return "failed"
@@ -354,13 +402,27 @@ async def store_failure(sf: async_sessionmaker, settings: Settings, job: Job, *,
             if not await queue.hold(s, job.id, worker_id, job.lease_gen):
                 raise _StaleLease
             attempt = CrawlAttempt(queue_id=job.id, business_id=job.business_id, worker_id=worker_id, started_at=now, finished_at=now,
-                                   outcome={"timeout": "timeout", "blocked": "blocked", "skipped": "http_error", "failed": "http_error",
+                                   outcome={"timeout": "timeout", "blocked": "blocked", "skipped": "http_error", "failed": "http_error", "gone": "http_error",
                                             "http_transient": "http_error"}.get(outcome, "error"),
                                    http_status=status, error=(error or "")[:500],
                                    **_audit_cols({**(audit or {}), "page_state": state, "failure_category": category}, job, requested_url))
             s.add(attempt)
             await s.flush()
-            await _verification_unknown(s, job, [url_key(requested_url)], status, attempt.id, now)
+            known = [r[0] for r in (await s.execute(text(
+                "SELECT id FROM backlink_records WHERE business_id = :b AND normalized_source_url = ANY(:k)"),
+                {"b": job.business_id, "k": [url_key(requested_url)]})).all()]
+            if outcome == "gone" and known:  # 404/410 is definitive but unconfirmed: counts like a clean miss, 'lost' only on the repeat
+                res = await _record_misses(s, known, now, settings)
+                if any(v[0] == "lost" for v in res.values()):
+                    await s.execute(text("SELECT gap_mark_businesses(ARRAY[CAST(:b AS integer)])"), {"b": job.business_id})
+                await s.execute(pg_insert(BacklinkVerification).values([
+                    {"backlink_id": i, "attempt_id": attempt.id, "verified_at": now, "result": "absent" if v[1] == "absent" else "unknown",
+                     "http_status": status} for i, v in res.items()]))
+            else:
+                if outcome == "gone":
+                    outcome = "skipped"  # nothing stored depends on this page: the old terminal behaviour
+                await _verification_unknown(s, job, [url_key(requested_url)], status, attempt.id, now)
+                await _mark_unknown(s, known, now)
             final = await queue.finish(s, job.id, outcome=outcome, http_status=status, error=(error or "")[:500], now=now,
                                        retry_count=job.retry_count, settings=settings, retry_after=retry_after,
                                        worker_id=worker_id, lease_gen=job.lease_gen)

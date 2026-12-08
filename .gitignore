@@ -7,3 +7,7 @@ __pycache__/
 logs/
 .env.server
 .env.local.bak
+
+# Phase 0: never commit DB dumps or server env
+/backups/
+*.dump

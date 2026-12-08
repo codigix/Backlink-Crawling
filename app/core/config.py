@@ -123,6 +123,12 @@ class Settings(BaseSettings):
     crawlee_robots_unreachable_fail_open: bool = Field(False, validation_alias="CRAWLEE_ROBOTS_UNREACHABLE_FAIL_OPEN")
     crawlee_robots_cache_hours: float = Field(24.0, validation_alias="CRAWLEE_ROBOTS_CACHE_HOURS")
     crawlee_retry_after_cap: float = Field(86400.0, validation_alias="CRAWLEE_RETRY_AFTER_CAP")
+    # Phase 1 verification: a backlink turns 'lost' only after this many clean, content-validated misses, each at least this far apart
+    crawlee_confirm_misses: int = Field(2, ge=2, validation_alias="CRAWLEE_CONFIRM_MISSES")
+    crawlee_confirm_interval_hours: float = Field(24.0, ge=0, validation_alias="CRAWLEE_CONFIRM_INTERVAL_HOURS")
+    # failed / blocked pages that still hold stored backlinks are re-queued this many times, first after N days, doubling each time
+    crawlee_reverify_max: int = Field(3, ge=0, validation_alias="CRAWLEE_REVERIFY_MAX")
+    crawlee_reverify_days: float = Field(7.0, gt=0, validation_alias="CRAWLEE_REVERIFY_DAYS")
     crawlee_allow_private_hosts: bool = Field(False, validation_alias="CRAWLEE_ALLOW_PRIVATE_HOSTS")  # tests only
     # Extra URL path rules, ADDED to the four built-in ones (/tags /tagged /likes /comments). Comma separated, e.g. "/activity,/dashboard".
     crawler_additional_excluded_paths: str = Field("", validation_alias="CRAWLER_ADDITIONAL_EXCLUDED_PATHS")

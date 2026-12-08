@@ -78,8 +78,8 @@ async def delete_status(task_id: str):
     return DeleteStatus(task_id=task_id, status=t["status"], detail=t.get("detail"))
 
 
-@router.delete("/{target_domain:path}", response_model=DeleteResponse, status_code=202,
-               summary="Delete a business and ALL its data (runs in the background). Input: domain or URL.",
+@router.delete("/{target_domain}", response_model=DeleteResponse, status_code=202,  # single segment: a ':path' here let DELETE /businesses/x/anything delete x
+               summary="Delete a business and ALL its data (runs in the background). Input: the business domain (one path segment).",
                responses={404: {"description": "not onboarded"}, 409: {"description": "sync in progress"}})
 async def delete_business(target_domain: str, background: BackgroundTasks, settings: Annotated[Settings, Depends(get_settings)],
                           sf=Depends(get_session_factory)):

@@ -15,15 +15,19 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings
 from app.crawler.extractor import extract_page
 from app.models.business import Business
 from app.models.scheduler import ExecutionTurn
 from app.repositories import crawl_queue_repository as queue
 from app.services import crawl_service as svc
 
-# Defaults = the restored 0019 copy. Override both to run against a clone migrated to head (the new code reads 0025 columns).
-REAL_FENCING_DB = os.environ.get("BF_FENCING_DB", "bf_fencing_real_e2e")
+# Fail closed: this test INSERTs/DELETEs a business, so it only ever talks to a loopback copy named exactly bf_fencing_real_e2e,
+# given by BF_FENCING_TEST_DATABASE_URL. It never reads BF_DATABASE_URL / DATABASE_URL / API_DATABASE_URL / WORKER_DATABASE_URL.
+REAL_FENCING_DB = "bf_fencing_real_e2e"
+FENCING_URL_ENV = "BF_FENCING_TEST_DATABASE_URL"
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+# Default = the restored 0019 copy. Override to run against a clone migrated to head (the new code reads 0025 columns).
 EXPECTED_REV = os.environ.get("BF_FENCING_REV", "0019")
 BASELINE_TABLES = (
     "businesses",
@@ -36,8 +40,20 @@ BASELINE_TABLES = (
 )
 
 
-def _db_url() -> str:
-    return make_url(get_settings().database_url).set(database=REAL_FENCING_DB).render_as_string(hide_password=False)
+def fencing_db_url(env: Any = os.environ) -> str | None:
+    """None when the dedicated URL is unset (caller skips); ValueError (never containing the URL) when it is unsafe."""
+    raw = env.get(FENCING_URL_ENV)
+    if not raw:
+        return None
+    try:
+        u = make_url(raw)
+    except Exception:  # noqa: BLE001 - the parser's message can echo the URL
+        raise ValueError(f"{FENCING_URL_ENV} is not a valid database URL") from None
+    if u.host not in LOOPBACK_HOSTS:
+        raise ValueError(f"{FENCING_URL_ENV} host must be one of {LOOPBACK_HOSTS}, got {u.host!r}")
+    if u.database != REAL_FENCING_DB:
+        raise ValueError(f"{FENCING_URL_ENV} database must be exactly {REAL_FENCING_DB!r}, got {u.database!r}")
+    return raw
 
 
 def _settings(db_url: str, *, lease_seconds: int = 2) -> Settings:
@@ -283,7 +299,12 @@ def _proc_store_after_pid_report(
 
 @pytest.fixture
 async def real_db_probe():
-    db_url = _db_url()
+    try:
+        db_url = fencing_db_url()  # validated before any engine exists
+    except ValueError as e:
+        pytest.fail(str(e))
+    if db_url is None:
+        pytest.skip(f"set {FENCING_URL_ENV} to a loopback postgres URL for {REAL_FENCING_DB} to run the multiprocess fencing tests")
     engine, sf = _make_sf(db_url)
     tag = uuid.uuid4().hex[:8]
     domain = f"fencing-e2e-{tag}.example.com"
