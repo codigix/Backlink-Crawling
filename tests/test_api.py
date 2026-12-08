@@ -82,7 +82,10 @@ async def test_delete_business_removes_all_related_data(make_client, sf):
     c, _ = await onboarded(make_client, [p])
     assert (await c.post("/discovery/onboard", json={"url": "other-site.com"})).status_code == 200  # must survive
     r = await c.delete("/businesses/https://www.codigix.co/about")
-    assert r.status_code == 200 and r.json()["deleted"] == "codigix.co" and r.json()["backlinks_deleted"] == 25
+    assert r.status_code == 202 and r.json()["deleted"] == "codigix.co" and r.json()["backlinks_deleted"] == 25
+    tid = r.json()["task_id"]
+    assert (await c.get(f"/businesses/delete-status/{tid}")).json()["status"] == "deleted"
+    assert (await c.get(f"/businesses/delete-status/{tid}")).status_code == 404  # read once, then gone
     # every table holds only the surviving business's rows: 1 link, its source + observation, 1 domain, 1 sync
     for table, n in (("businesses", 1), ("backlink_records", 1), ("backlink_sources", 1), ("backlink_observations", 1),
                      ("referring_domains", 1), ("sync_history", 1)):

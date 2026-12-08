@@ -78,7 +78,7 @@ async def test_backlink_route_exposes_new_fields_and_old_ones_unchanged(make_cli
               "link_type", "is_nofollow", "is_sponsored", "is_ugc", "first_seen", "last_seen"):
         assert k in item
     assert (item["status"], item["is_dofollow"], item["placement"], item["published_at"], item["is_sitewide"]) == ("new", False, None, None, False)
-    assert (await c.delete("/businesses/codigix.co")).status_code == 200  # delete still removes everything, incl. new tables
+    assert (await c.delete("/businesses/codigix.co")).status_code == 202  # delete still removes everything, incl. new tables
     for t in ("business_profiles", "business_search_queries", "discovered_pages", "crawl_queue", "pipeline_runs", "backlink_verifications"):
         assert await scalar(sf, f"select count(*) from {t}") == 0
 
@@ -97,7 +97,7 @@ async def test_delete_removes_pipeline_data_too(make_client, sf):
         row, _ = await profile_service.save_profile(s, bid, BusinessProfileModel.model_validate(good()), "llm", "m", PAGES, datetime.now(UTC))
         await query_service.save_queries(s, bid, row.profile_hash, [("q one", "branded")], datetime.now(UTC))
     await c.post("/discovery/onboard", json={"url": "keep.com"})
-    assert (await c.delete("/businesses/codigix.co")).status_code == 200
+    assert (await c.delete("/businesses/codigix.co")).status_code == 202
     for t in ("business_profiles", "business_search_queries", "discovered_pages", "discovered_page_sources", "crawl_queue", "pipeline_runs"):
         assert await scalar(sf, f"select count(*) from {t}") == 0, t
     assert await scalar(sf, "select count(*) from businesses") == 1

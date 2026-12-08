@@ -1,7 +1,9 @@
+import logging
+import uuid
 from datetime import timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
@@ -22,6 +24,7 @@ class DeleteResponse(BaseModel):
     deleted: str
     backlinks_deleted: int
     referring_domains_deleted: int
+    task_id: str
     message: str
 
 
@@ -44,20 +47,54 @@ async def list_businesses(session: Session, page: Page = 1, page_size: PageSize 
                         items=[BusinessItem.model_validate(r, from_attributes=True) for r in rows])
 
 
-@router.delete("/{target_domain:path}", response_model=DeleteResponse,
-               summary="Delete a business and ALL its data. Input: domain or URL.",
+_delete_tasks: dict[str, dict] = {}  # shortcut: in-memory, per process, lost on restart; an entry is dropped when its final status is read
+
+
+async def _delete_in_background(sf, task_id: str, business_id: int, lock_timeout: timedelta) -> None:
+    # the cascade over millions of rows outlives any HTTP timeout, so it runs after the response
+    try:
+        async with sf() as s, s.begin():
+            gone = await biz_repo.delete_if_idle(s, business_id, utcnow(), lock_timeout)
+        _delete_tasks[task_id].update(status="deleted" if gone else "failed", detail=None if gone else "a sync started; business not deleted")
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger(__name__).exception("background business delete failed: business_id=%s", business_id)
+        _delete_tasks[task_id].update(status="failed", detail=type(e).__name__)
+
+
+class DeleteStatus(BaseModel):
+    task_id: str
+    status: str  # deleting | deleted | failed
+    detail: str | None = None
+
+
+@router.get("/delete-status/{task_id}", response_model=DeleteStatus, summary="Status of a background delete. A finished task is removed once read.",
+            responses={404: {"description": "unknown or already-read task"}})
+async def delete_status(task_id: str):
+    t = _delete_tasks.get(task_id)
+    if t is None:
+        raise HTTPException(404, "unknown task id (already reported, or the API restarted)")
+    if t["status"] != "deleting":
+        del _delete_tasks[task_id]
+    return DeleteStatus(task_id=task_id, status=t["status"], detail=t.get("detail"))
+
+
+@router.delete("/{target_domain:path}", response_model=DeleteResponse, status_code=202,
+               summary="Delete a business and ALL its data (runs in the background). Input: domain or URL.",
                responses={404: {"description": "not onboarded"}, 409: {"description": "sync in progress"}})
-async def delete_business(target_domain: str, settings: Annotated[Settings, Depends(get_settings)],
+async def delete_business(target_domain: str, background: BackgroundTasks, settings: Annotated[Settings, Depends(get_settings)],
                           sf=Depends(get_session_factory)):
+    lock_timeout = timedelta(minutes=settings.sync_lock_timeout_minutes)
     async with sf() as s, s.begin():
         b = await backlink_service.resolve_business(s, target_domain)  # 422 invalid / 404 unknown
         total_links = (await backlink_repository.link_counts(s, b.id))["total_link_count"]
-        gone = await biz_repo.delete_if_idle(s, b.id, utcnow(), timedelta(minutes=settings.sync_lock_timeout_minutes))
-    if gone is None:
+    if b.status == "syncing" and b.sync_started_at and b.sync_started_at >= utcnow() - lock_timeout:
         raise HTTPException(409, "A sync is running for this business. Try again when it finishes.")
-    return DeleteResponse(deleted=gone.normalized_domain, backlinks_deleted=total_links,
-                          referring_domains_deleted=gone.referring_domain_count,
-                          message="Business and all related data deleted.")
+    task_id = uuid.uuid4().hex
+    _delete_tasks[task_id] = {"status": "deleting"}
+    background.add_task(_delete_in_background, sf, task_id, b.id, lock_timeout)
+    return DeleteResponse(deleted=b.normalized_domain, backlinks_deleted=total_links,
+                          referring_domains_deleted=b.referring_domain_count, task_id=task_id,
+                          message=f"Delete started in the background; poll GET /businesses/delete-status/{task_id}.")
 
 
 class TargetDomainIn(BaseModel):
