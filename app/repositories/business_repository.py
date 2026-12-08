@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -52,6 +52,7 @@ async def claim_sync(s: AsyncSession, business_id: int, now: datetime, lock_time
 async def delete_if_idle(s: AsyncSession, business_id: int, now: datetime, lock_timeout: timedelta) -> Business | None:
     """Delete unless a live sync holds the business. Child rows (backlinks, sources, observations,
     referring domains, sync history) go with it through ON DELETE CASCADE foreign keys."""
+    await s.execute(text("SET LOCAL statement_timeout = 0"))  # cascade over large child tables outlives the role's timeout; scoped to this transaction
     stmt = (delete(Business)
             .where(Business.id == business_id,
                    (Business.status != "syncing") | (Business.sync_started_at < now - lock_timeout))
