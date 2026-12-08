@@ -19,6 +19,7 @@ from app.models import Business, BacklinkVerification, CrawlAttempt, SyncHistory
 from app.repositories import backlink_repository as repo
 from app.repositories import crawl_queue_repository as queue
 from app.repositories.crawl_queue_repository import QueueItem
+from app.utils.gmb import is_maps_source
 from app.utils.fingerprint import backlink_fingerprint, occurrence_fingerprint, url_key
 from app.utils.target_match import is_target_business_link, normalize_targets
 from app.utils.url_filter import is_excluded_url
@@ -66,6 +67,8 @@ def url_rejection(url: str) -> str | None:
         return "non_public_host"
     if is_adult_host(p.hostname):
         return "adult_site"
+    if is_maps_source(cleaned):
+        return "excluded_gmb_link"
     if p.path.lower().endswith(SKIP_EXTENSIONS):
         return "unsupported_file_type"
     if len(cleaned) > 2000:
@@ -172,7 +175,7 @@ def _rows_for_page(job: Job, ex: PageExtract, status: int | None, now: datetime,
                 "source_title": ex.title, "source_language": ex.language, "source_http_status": status,
                 "published_at": pub.value if pub else None, "published_date_source": pub.source if pub else None,
                 "published_date_confidence": pub.confidence if pub else None, "published_date_raw": pub.raw if pub else None,
-                "first_seen": now, "last_seen": now, "first_verified_at": now, "last_verified_at": now, "status": "active"})
+                "last_seen": now, "first_verified_at": now, "last_verified_at": now, "status": "active"})
     return rows, ambiguous
 
 
@@ -287,9 +290,10 @@ async def store_page(sf: async_sessionmaker, settings: Settings, job: Job, *, re
                 await s.flush()
                 present_ids, inserted, obs = await repo.upsert_crawled_backlinks(s, rows, sync_id=sync.id, now=now)
                 sync.records_inserted, sync.records_existing, sync.observations_recorded = inserted, len(present_ids) - inserted, obs
-                await s.execute(pg_insert(BacklinkVerification).values([
-                    {"backlink_id": i, "attempt_id": attempt.id, "verified_at": now, "result": "present", "http_status": status}
-                    for i in present_ids.values()]))
+                if present_ids:  # empty when every row was a Maps/GMB source and filtered out
+                    await s.execute(pg_insert(BacklinkVerification).values([
+                        {"backlink_id": i, "attempt_id": attempt.id, "verified_at": now, "result": "present", "http_status": status}
+                        for i in present_ids.values()]))
 
             # Stored links that live on this page but were NOT found: verified absent (the page loaded fine).
             stored = (await s.execute(text(

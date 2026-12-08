@@ -142,6 +142,8 @@ class Settings(BaseSettings):
         return self.crawlee_max_pages_per_batch or self.crawlee_max_pages_per_business
 
     # --- central scheduler (turns / priority / slots). Requires migration 0018. ---
+    history_enabled: bool = Field(True, validation_alias="HISTORY_ENABLED")  # Wayback first_seen lookups (free, rate-limited); False = first_seen stays NULL
+    history_batch: int = Field(5, validation_alias="HISTORY_BATCH")  # source URLs examined per worker tick
     scheduler_enabled: bool = Field(True, validation_alias="SCHEDULER_ENABLED")  # False = old behaviour: every business runs at once, no gating
     scheduler_max_active_businesses: int = Field(10, validation_alias="SCHEDULER_MAX_ACTIVE_BUSINESSES")  # businesses holding a turn at once
     scheduler_turn_seconds: float = Field(10800.0, validation_alias="SCHEDULER_TURN_SECONDS")  # 3 h of active time per turn

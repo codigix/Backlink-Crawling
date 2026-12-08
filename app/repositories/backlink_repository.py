@@ -1,11 +1,12 @@
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, case, func, literal_column, select, text
+from sqlalchemy import and_, case, func, literal_column, or_, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import BacklinkObservation, BacklinkRecord, BacklinkSource, ReferringDomain
+from app.utils.gmb import is_maps_source
 
 CHUNK = 500  # 500 rows * ~16 columns stays far below asyncpg's 32767 parameter limit
 
@@ -17,6 +18,7 @@ async def upsert_backlinks(s: AsyncSession, rows: list[dict[str, Any]], *, sync_
     """Bulk upsert unique rows (already deduplicated by fingerprint) + provider attribution +
     observations. Returns (inserted, existing, observations_recorded)."""
     inserted = existing = observations = 0
+    rows = [r for r in rows if not is_maps_source(r["source_url"])]  # Maps / Business Profile pages are never backlink sources
     rows = sorted(rows, key=lambda r: r["fingerprint"])  # stable lock order -> no deadlocks between syncs
     for i in range(0, len(rows), CHUNK):
         chunk = rows[i:i + CHUNK]
@@ -28,9 +30,13 @@ async def upsert_backlinks(s: AsyncSession, rows: list[dict[str, Any]], *, sync_
             cond = and_(newer, getattr(ex, col).is_not(None)) if nullable else newer
             return case((cond, getattr(ex, col)), else_=getattr(cur, col))
 
+        earlier = and_(ex.first_seen.is_not(None), or_(cur.first_seen.is_(None), ex.first_seen < cur.first_seen))  # earliest evidence wins, with its basis
         stmt = ins.on_conflict_do_update(index_elements=["fingerprint"], set_={
-            "first_seen": func.least(cur.first_seen, ex.first_seen),
-            "last_seen": func.greatest(cur.last_seen, ex.last_seen),
+            "first_seen": case((earlier, ex.first_seen), else_=cur.first_seen),
+            "first_seen_source": case((earlier, ex.first_seen_source), else_=cur.first_seen_source),
+            "first_seen_after": case((earlier, ex.first_seen_after), else_=cur.first_seen_after),
+            # a crawl-verified row's last_seen moves only on a crawl verification, never on a provider re-sync
+            "last_seen": case((cur.last_verified_at.is_not(None), cur.last_seen), else_=func.greatest(cur.last_seen, ex.last_seen)),
             "anchor_text": keep_new("anchor_text", True),
             "rel_attributes": keep_new("rel_attributes", True),
             "is_nofollow": keep_new("is_nofollow"), "is_sponsored": keep_new("is_sponsored"), "is_ugc": keep_new("is_ugc"),
@@ -47,7 +53,7 @@ async def upsert_backlinks(s: AsyncSession, rows: list[dict[str, Any]], *, sync_
         inserted += new_count
         existing += len(res) - new_count
 
-        src = [{"backlink_id": ids[r["fingerprint"]], "provider": provider, "first_seen": r["first_seen"],
+        src = [{"backlink_id": ids[r["fingerprint"]], "provider": provider, "first_seen": r["first_seen"] or now,  # per-provider report time, not a link date
                 "last_seen": r["last_seen"]} for r in chunk]
         s_ins = pg_insert(BacklinkSource).values(src)
         await s.execute(s_ins.on_conflict_do_update(
@@ -161,14 +167,14 @@ async def upsert_crawled_backlinks(s: AsyncSession, rows: list[dict[str, Any]], 
     value that is present (a page that stops exposing its date does not erase a known one)."""
     ids: dict[str, int] = {}
     inserted = observations = 0
-    rows = sorted({r["fingerprint"]: r for r in rows}.values(), key=lambda r: r["fingerprint"])
+    rows = sorted({r["fingerprint"]: r for r in rows if not is_maps_source(r["source_url"])}.values(), key=lambda r: r["fingerprint"])
     for i in range(0, len(rows), CHUNK):
         chunk = rows[i:i + CHUNK]
         ins = pg_insert(BacklinkRecord).values(chunk)
         ex, cur = ins.excluded, BacklinkRecord
         set_ = {f: getattr(ex, f) for f in _CRAWL_FIELDS}
         set_.update({
-            "first_seen": func.least(cur.first_seen, ex.first_seen), "last_seen": func.greatest(cur.last_seen, ex.last_seen),
+            "last_seen": func.greatest(cur.last_seen, ex.last_seen),  # first_seen is never touched by a crawl
             "status": "active", "first_verified_at": func.coalesce(cur.first_verified_at, ex.first_verified_at),
             "last_verified_at": ex.last_verified_at, "updated_at": now,
             "normalized_source_url": func.coalesce(cur.normalized_source_url, ex.normalized_source_url),

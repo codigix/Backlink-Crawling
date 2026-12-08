@@ -32,7 +32,12 @@ class BacklinkRecord(Base, Timestamps):
     is_nofollow: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     is_sponsored: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
     is_ugc: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("false"))
-    first_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # first_seen = earliest evidence-backed date the link existed on the source page (NULL = unknown). NEVER a crawl/seed/ingest time.
+    # Detection time (when we stored it) is created_at; last_seen = last successful verification.
+    first_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    first_seen_source: Mapped[str | None] = mapped_column(String(32))  # wayback_earliest_snapshot | wayback_interval | provider
+    first_seen_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # wayback_interval: last snapshot WITHOUT the link (exclusive lower bound)
+    history_next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # NULL = never checked; also the claim lease
     last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     # DB-level identity of one link occurrence (globally unique; a destination belongs to exactly one business,
     # so this also guarantees UNIQUE(business_id, fingerprint)). sha256(source, destination, tag), or that plus

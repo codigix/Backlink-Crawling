@@ -46,6 +46,7 @@ class FakeProvider:
 
 def settings(**kw) -> Settings:
     kw.setdefault("CRAWLEE_HOST_MIN_INTERVAL", 0)  # tests: no politeness sleeps unless a test asks for them
+    kw.setdefault("HISTORY_ENABLED", False)  # no live Wayback calls from tests; tests/test_first_seen.py enables it with a fake client
     kw.setdefault("SCHEDULER_ENABLED", False)  # legacy tests drive the queue directly; tests/test_scheduler.py turns it on
     return Settings(_env_file=None, BF_DATABASE_URL=TEST_URL, http_backoff_base_seconds=0, http_max_attempts=3, **kw)
 

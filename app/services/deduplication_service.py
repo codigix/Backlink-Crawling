@@ -27,11 +27,12 @@ def prepare_backlinks(business_id: int, own_domain: str, items: list[NormalizedB
             continue
         fp = backlink_fingerprint(nb.source_url, nb.destination_url, nb.link_type)
         tokens = set((nb.rel or "").split())
-        first, last = nb.first_seen or now, nb.last_seen or nb.first_seen or now
+        first, last = nb.first_seen, nb.last_seen or nb.first_seen or now  # first_seen only when the provider supplied one (never `now`)
         row = by_fp.get(fp)
         if row:
             out.duplicates_in_response += 1
-            row["first_seen"], row["last_seen"] = min(row["first_seen"], first), max(row["last_seen"], last)
+            row["first_seen"], row["last_seen"] = min((d for d in (row["first_seen"], first) if d), default=None), max(row["last_seen"], last)
+            row["first_seen_source"] = "provider" if row["first_seen"] else None
             row["anchor_text"] = row["anchor_text"] or nb.anchor_text
             continue
         by_fp[fp] = {
@@ -40,7 +41,7 @@ def prepare_backlinks(business_id: int, own_domain: str, items: list[NormalizedB
             "destination_domain": registered_domain_of(nb.destination_url) or own_domain,
             "anchor_text": nb.anchor_text, "rel_attributes": nb.rel, "link_type": nb.link_type or "href",
             "is_nofollow": nb.is_nofollow or "nofollow" in tokens, "is_sponsored": "sponsored" in tokens,
-            "is_ugc": "ugc" in tokens, "first_seen": first, "last_seen": last,
+            "is_ugc": "ugc" in tokens, "first_seen": first, "first_seen_source": "provider" if first else None, "first_seen_after": None, "last_seen": last,
             "source_target_fingerprint": fp, "normalized_source_url": url_key(nb.source_url),
             "normalized_target_url": url_key(nb.destination_url), "normalized_anchor_text": normalize_anchor(nb.anchor_text),
             "is_dofollow": not (nb.is_nofollow or tokens & {"nofollow", "sponsored", "ugc"}),

@@ -1,5 +1,6 @@
 """Seed-URL submission: user-supplied pages that may link to the target are crawled before everything else, then the
 normal discovery pipeline (profile -> Keenable batches) runs as usual."""
+import asyncio
 import hashlib
 import logging
 from datetime import timedelta
@@ -135,13 +136,19 @@ async def verify_pending(sf, settings: Settings, limit: int = VERIFY_BATCH) -> i
 
 async def submit(sf: async_sessionmaker, settings: Settings, target: str, seeds: list[str]) -> SeedUrlsResponse:
     items, rejected, pending, seen, dups = [], [], {}, set(), 0
+    parsed = []
     for raw in seeds:
         try:
-            url, domain_only = parse_seed(raw, settings.excluded_paths)
+            parsed.append((raw, *parse_seed(raw, settings.excluded_paths)))
         except ValueError as e:
             rejected.append({"seed": str(raw)[:200], "reason": str(e)})
-            continue
-        verdict, why = await admission_verdict(sf, settings, url)
+    sem = asyncio.Semaphore(20)  # only short links hit the network; verify them concurrently, not one by one
+
+    async def verdict_of(url: str):
+        async with sem:
+            return await admission_verdict(sf, settings, url)
+    verdicts = await asyncio.gather(*(verdict_of(u) for _, u, _ in parsed))
+    for (raw, url, domain_only), (verdict, why) in zip(parsed, verdicts):
         if verdict == "reject":
             rejected.append({"seed": str(raw)[:200], "reason": why})
             continue

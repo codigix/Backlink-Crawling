@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.schemas.business import Pagination
 
@@ -19,7 +19,10 @@ class BacklinkOut(BaseModel):
     is_nofollow: bool
     is_sponsored: bool
     is_ugc: bool
-    first_seen: datetime
+    first_seen: datetime | None  # earliest evidence-backed date the link existed; NULL = unknown
+    first_seen_source: str | None = None  # wayback_earliest_snapshot | wayback_interval | provider
+    first_seen_after: datetime | None = None  # wayback_interval: link was absent at this earlier snapshot
+    detected_at: datetime | None = Field(None, validation_alias="created_at")  # when our crawler first stored it
     last_seen: datetime
     # added in phase 2 (all optional: existing clients keep working). NULL = not verified by a crawl yet.
     status: str = "new"

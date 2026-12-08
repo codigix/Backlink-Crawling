@@ -27,6 +27,25 @@ def _host_path(url: str) -> tuple[str, str]:
     return host, path
 
 
+_GOOGLE_HOST = re.compile(r"^(?:maps\.)?google\.(?:com?\.)?[a-z]{2,3}$|^google\.com$")
+
+
+def is_maps_source(url: str) -> bool:
+    """Any Google Maps / Business Profile page (never a backlink source): google.<tld>/maps*, maps.google.<tld>, goo.gl/maps*,
+    g.page, business.google.com listings. Explicit host+path only: sites.google.com, docs, drive etc. are NOT matched.
+    maps.app.goo.gl is not matched here: seeds resolve it first (a route there is allowed); its resolved URL is matched."""
+    host, path = _host_path(url)
+    if host == "goo.gl":
+        return path == "/maps" or path.startswith("/maps/")
+    if _GOOGLE_HOST.match(host):
+        # shortcut: a bare Maps home (google.com/maps, maps.google.com/) has no business behind it and stays allowed (seed tests pin that)
+        q = bool(urlsplit(url).query)
+        if host.startswith("maps."):
+            return path not in ("/", "/maps") or q
+        return path.startswith("/maps/") or (path == "/maps" and q)
+    return is_direct_gmb_profile(url)
+
+
 def is_gmb_share_candidate(url: str) -> bool:
     """share.google/<id>: could be GMB, must be confirmed by redirect resolution."""
     host, path = _host_path(url)

@@ -118,7 +118,7 @@ def _backlink_row(it: Item, now: datetime) -> dict:
         "anchor_text": it.anchor, "rel_attributes": lt if lt in ("nofollow", "sponsored", "ugc") else None, "link_type": "href",
         "is_nofollow": lt == "nofollow", "is_sponsored": lt == "sponsored", "is_ugc": lt == "ugc",
         "is_dofollow": None if lt is None else lt == "dofollow", "placement": it.placement,
-        "first_seen": now, "last_seen": now, "source_target_fingerprint": fp,
+        "first_seen": None, "last_seen": now, "source_target_fingerprint": fp,  # submission time is not when the link appeared
         "normalized_source_url": url_key(it.src), "normalized_target_url": url_key(it.dst),
         "normalized_anchor_text": normalize_anchor(it.anchor), "status": "new",
         "published_at": it.published_at, "published_date_source": "manual" if it.published_at else None,

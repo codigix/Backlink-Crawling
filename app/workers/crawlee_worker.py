@@ -23,7 +23,7 @@ from app.repositories import crawl_queue_repository as queue
 from app.services import crawl_service as svc
 from app.services import competitor_sync, coordinator, db_pressure, gap_snapshot, scheduler, target_domain_resolver
 from app.services import discovery_service as discovery
-from app.services import seed_service
+from app.services import first_seen_history, seed_service
 from app.services.sync_service import utcnow
 
 logger = logging.getLogger(__name__)
@@ -95,12 +95,13 @@ class Worker:
         comp = await competitor_sync.run_due(self.sf, self.settings, self.competitor_provider, self.worker_id) if self.competitor_provider and calm else 0
         # backlink-gap snapshots: built here (leased, atomic), never inside a GET; runs even when no competitor provider is configured
         gap = await gap_snapshot.run_due(self.sf, self.settings, self.worker_id) if calm else 0
+        hist = await first_seen_history.run_due(self.sf, self.settings) if calm and self.settings.history_enabled else 0  # best-effort: never raises
         stats = None
         if pressure == db_pressure.NORMAL:
             stats = await self.crawl_once()
         elif pressure == db_pressure.HIGH:  # half-size batches keep the crawl moving while the DB recovers
             stats = await self.crawl_once(self.settings.model_copy(update={"crawlee_batch_size": max(1, self.settings.crawlee_batch_size // 2)}))
-        return bool(did or steps or comp or gap or stats)
+        return bool(did or steps or comp or gap or hist or stats)
 
     async def run_forever(self) -> None:
         log(logger, "worker started", worker=self.worker_id, llm=getattr(self.llm, "model", None) or "fallback-only",
