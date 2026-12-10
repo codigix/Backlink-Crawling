@@ -28,7 +28,7 @@ REAL_FENCING_DB = "bf_fencing_real_e2e"
 FENCING_URL_ENV = "BF_FENCING_TEST_DATABASE_URL"
 LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
 # Default = the restored 0019 copy. Override to run against a clone migrated to head (the new code reads 0025 columns).
-EXPECTED_REV = os.environ.get("BF_FENCING_REV", "0019")
+EXPECTED_REV = os.environ.get("BF_FENCING_REV", "0028")
 BASELINE_TABLES = (
     "businesses",
     "crawl_queue",

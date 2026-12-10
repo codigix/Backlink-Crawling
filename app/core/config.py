@@ -129,6 +129,9 @@ class Settings(BaseSettings):
     # failed / blocked pages that still hold stored backlinks are re-queued this many times, first after N days, doubling each time
     crawlee_reverify_max: int = Field(3, ge=0, validation_alias="CRAWLEE_REVERIFY_MAX")
     crawlee_reverify_days: float = Field(7.0, gt=0, validation_alias="CRAWLEE_REVERIFY_DAYS")
+    # long-term re-check of pages that hold 'lost' backlinks (a restored page / a link lost under the old single-miss rule): first after N days, doubling
+    crawlee_lost_recheck_days: float = Field(30.0, gt=0, validation_alias="CRAWLEE_LOST_RECHECK_DAYS")
+    crawlee_lost_recheck_max: int = Field(3, ge=0, validation_alias="CRAWLEE_LOST_RECHECK_MAX")
     crawlee_allow_private_hosts: bool = Field(False, validation_alias="CRAWLEE_ALLOW_PRIVATE_HOSTS")  # tests only
     # Extra URL path rules, ADDED to the four built-in ones (/tags /tagged /likes /comments). Comma separated, e.g. "/activity,/dashboard".
     crawler_additional_excluded_paths: str = Field("", validation_alias="CRAWLER_ADDITIONAL_EXCLUDED_PATHS")

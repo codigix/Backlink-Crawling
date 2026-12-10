@@ -74,9 +74,11 @@ class BacklinkRecord(Base, Timestamps):
     status: Mapped[str] = mapped_column(String(10), default="new", server_default="new")
     redirect_chain: Mapped[list | None] = mapped_column(JSONB)  # set when the link reaches us through a redirect
     first_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # first confirmed present
-    last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # last real check attempt
+    last_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # last time EVIDENCE was obtained (link seen / clean miss); failed or unverifiable checks do not move it
     # --- removal confirmation (migration 0027): 'lost' needs crawlee_confirm_misses clean misses, spaced apart ---
     miss_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # consecutive clean misses; reset when the link is seen again
     first_missed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # first miss of the current streak (NULL = no streak)
     last_missed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_verification_result: Mapped[str | None] = mapped_column(String(16))  # present | absent_pending | absent | unknown
+    last_verification_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # when that result was set (migration 0028); an 'unknown' result is NOT fresh evidence
+    last_verification_state: Mapped[str | None] = mapped_column(String(28))  # the page_state behind it (HTTP_403, JS_RENDER_REQUIRED, ...)

@@ -275,6 +275,9 @@ class BatchRunner:
                     if link.target_url not in cache:
                         cache[link.target_url] = await resolve_redirects(link.target_url, self.settings, client, targets, gate)
                     chain, final, outcome = cache[link.target_url]
+                    if outcome == "unresolved:http_429" and chain:  # the redirect host asked us to slow down: the shared domain window now holds every worker back
+                        await throttle.record_rate_limit(self.sf, self.settings, throttle.domain_key(chain[-1]["url"]),
+                                                         throttle.parse_retry_after(chain[-1].get("retry_after"), utcnow()), utcnow())
                     hit = outcome == "resolved" and is_target_business_link(final, targets)
                     if e is ex:
                         out.append({"link": link.target_url, "outcome": outcome, "chain": chain, "target_match": hit})

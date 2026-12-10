@@ -142,6 +142,7 @@ class CrawlQueue(Base):
     last_error: Mapped[str | None] = mapped_column(Text)
     dead_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # consecutive definitive 404/410 answers (migration 0027)
     reverify_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # scheduled re-checks of a failed/blocked page
+    lost_recheck_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")  # long-term re-checks of a page holding 'lost' backlinks (0028)
     first_discovered_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

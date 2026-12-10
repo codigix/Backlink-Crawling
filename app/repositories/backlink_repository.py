@@ -175,7 +175,8 @@ async def upsert_crawled_backlinks(s: AsyncSession, rows: list[dict[str, Any]], 
         set_ = {f: getattr(ex, f) for f in _CRAWL_FIELDS}
         set_.update({
             "last_seen": func.greatest(cur.last_seen, ex.last_seen),  # first_seen is never touched by a crawl
-            "status": "active", "miss_count": 0, "first_missed_at": None, "last_missed_at": None, "last_verification_result": "present",  # seen again: streak over
+            "status": "active", "miss_count": 0, "first_missed_at": None, "last_missed_at": None, "last_verification_result": "present", "last_verification_at": now,
+            "last_verification_state": "TARGET_LINK_FOUND",  # seen again: streak over
             "first_verified_at": func.coalesce(cur.first_verified_at, ex.first_verified_at),
             "last_verified_at": ex.last_verified_at, "updated_at": now,
             "normalized_source_url": func.coalesce(cur.normalized_source_url, ex.normalized_source_url),

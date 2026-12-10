@@ -160,7 +160,19 @@ async def recover_and_schedule(s: AsyncSession, now: datetime, settings: Setting
           AND coalesce(q.last_crawled_at, q.first_discovered_at) <= CAST(:now AS timestamptz) - make_interval(secs => CAST(:days AS double precision) * 86400 * power(2, q.reverify_count))
           AND EXISTS (SELECT 1 FROM backlink_records b WHERE b.business_id = q.business_id AND b.normalized_source_url = q.canonical_url)
     """), {"now": now, "maxv": settings.crawlee_reverify_max, "days": settings.crawlee_reverify_days})
-    return rec.rowcount, due.rowcount + rev.rowcount
+    # Long-term re-check of pages that hold 'lost' backlinks: a page its owner restored (or a link marked lost under the old single-miss rule,
+    # miss_count = 0 = never confirmed) is crawled again. Only crawl evidence reactivates a link (upsert); first after crawlee_lost_recheck_days,
+    # doubling, at most crawlee_lost_recheck_max times. Legacy rows get their first check immediately. Normal lease() rules still apply.
+    lost = await s.execute(text("""
+        UPDATE crawl_queue q SET status = 'pending', retry_count = 0, lease_owner = NULL, lease_expires_at = NULL,
+               lost_recheck_count = lost_recheck_count + 1, next_crawl_at = :now
+        WHERE q.status IN ('completed','skipped','failed','blocked') AND q.lost_recheck_count < :maxl
+          AND EXISTS (SELECT 1 FROM backlink_records b WHERE b.business_id = q.business_id AND b.normalized_source_url = q.canonical_url
+                      AND b.status = 'lost' AND (b.miss_count = 0 AND q.lost_recheck_count = 0 OR
+                          coalesce(q.last_crawled_at, q.first_discovered_at) <= CAST(:now AS timestamptz)
+                              - make_interval(secs => CAST(:days AS double precision) * 86400 * power(2, q.lost_recheck_count))))
+    """), {"now": now, "maxl": settings.crawlee_lost_recheck_max, "days": settings.crawlee_lost_recheck_days})
+    return rec.rowcount, due.rowcount + rev.rowcount + lost.rowcount
 
 
 async def lease(s: AsyncSession, worker_id: str, now: datetime, settings: Settings) -> list[CrawlQueue]:

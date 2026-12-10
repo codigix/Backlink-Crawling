@@ -55,19 +55,19 @@ async def resolve_redirects(url: str, settings: Settings, client: httpx.AsyncCli
                 if is_google_share_hop(cur):
                     # Google answers HEAD 200 where GET gives the real 30x: one streamed GET, headers only (body never read)
                     async with client.stream("GET", cur, follow_redirects=False, headers={"Range": "bytes=0-0"}) as r:
-                        status, loc = r.status_code, r.headers.get("location")
+                        status, loc, ra = r.status_code, r.headers.get("location"), r.headers.get("retry-after")
                 else:
                     r = await client.head(cur, follow_redirects=False)
                     if r.status_code in (400, 403, 404, 405, 501):  # some hosts reject HEAD (second request: same URL, already gated)
                         r = await client.get(cur, follow_redirects=False, headers={"Range": "bytes=0-0"})
-                    status, loc = r.status_code, r.headers.get("location")
+                    status, loc, ra = r.status_code, r.headers.get("location"), r.headers.get("retry-after")
             except httpx.InvalidURL:  # httpx builds the next request from Location itself: a malformed Location raises here
                 chain.append({"url": cur, "status": None})
                 return chain, None, "unresolved:invalid_redirect"
             except httpx.HTTPError as e:
                 chain.append({"url": cur, "status": None})
                 return chain, None, f"unresolved:{type(e).__name__}"
-            chain.append({"url": cur, "status": status})
+            chain.append({"url": cur, "status": status, **({"retry_after": ra} if status == 429 and ra else {})})  # raw header: seconds or an HTTP date
             if status not in _REDIRECTS or not loc:
                 if status in (401, 403, 429, 451) or status >= 500:  # an access / rate-limit / server answer is not the destination: unresolved, never a verdict
                     return chain, None, f"unresolved:http_{status}"
