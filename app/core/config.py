@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     # Page budget of ONE discovery batch (search -> everything crawled from it). Not a lifetime cap: when it is reached the batch
     # drains, completes, and the next Keenable search starts. Unset = fall back to the legacy CRAWLEE_MAX_PAGES_PER_BUSINESS.
     crawlee_max_pages_per_batch: int | None = Field(None, validation_alias="CRAWLEE_MAX_PAGES_PER_BATCH")
+    # A discovery batch completes (and the next Keenable search may start) once its jobs up to this depth are finished; deeper
+    # descendants (measured yield ~0) keep crawling in the background under the same batch_id. 0 or more; set >= CRAWLEE_MAX_CRAWL_DEPTH to wait for all.
+    discovery_batch_required_depth: int = Field(2, validation_alias="DISCOVERY_BATCH_REQUIRED_DEPTH")
     crawlee_max_queued_per_business: int = Field(3000, validation_alias="CRAWLEE_MAX_QUEUED_PER_BUSINESS")  # backpressure: open jobs
     discovery_query_cooldown_hours: float = Field(168.0, validation_alias="DISCOVERY_QUERY_COOLDOWN_HOURS")  # re-run a used query after
     crawlee_max_pages_per_domain: int = Field(50, validation_alias="CRAWLEE_MAX_PAGES_PER_DOMAIN")

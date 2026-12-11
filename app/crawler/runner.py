@@ -189,10 +189,10 @@ class BatchRunner:
         self.stats["interrupted" if ok else "stale"] += 1
 
     async def _success(self, job: svc.Job, final_url: str, status: int, soup: BeautifulSoup, audit: dict | None = None,
-                       html_for_dates: bool = True, raw: tuple[int | None, int | None] = (None, None)) -> None:
+                       html_for_dates: bool = True, raw: tuple[int | None, int | None] = (None, None), x_robots: str | None = None) -> None:
         now = utcnow()
         audit = dict(audit or {})
-        ex = extract_page(soup, final_url, job.targets, now)
+        ex = extract_page(soup, final_url, job.targets, now, x_robots=x_robots)
         if ex.published is None and html_for_dates:  # structured metadata missed: let htmldate estimate (conf 0.4)
             ex.published = extract_published(soup, now, str(soup), use_htmldate=True)
         if ex.needs_js and not job.render_js:  # static HTML is only an app shell
@@ -212,7 +212,7 @@ class BatchRunner:
         if quality:
             audit["page_state"], audit["failure_category"] = quality, svc._QUALITY_CATEGORY[quality]
         await throttle.record_success(self.sf, throttle.domain_key(job.url), now)
-        others = self._other_business_extracts(soup, ex, job, final_url, now)  # same page, links to the other tracked businesses
+        others = self._other_business_extracts(soup, ex, job, final_url, now, x_robots)  # same page, links to the other tracked businesses
         redirects = await self._resolve_redirects(ex, job, others)
         if redirects:
             audit["redirect_chain"] = redirects
@@ -241,7 +241,7 @@ class BatchRunner:
         return n < self.settings.crawlee_playwright_max_per_business
 
     @staticmethod
-    def _other_business_extracts(soup, ex, job: svc.Job, final_url: str, now) -> dict[int, "PageExtract"]:
+    def _other_business_extracts(soup, ex, job: svc.Job, final_url: str, now, x_robots: str | None = None) -> dict[int, "PageExtract"]:
         """In-memory only. A page crawled for one business may also link to other tracked businesses; evaluate it for each of
         those too, but only when some link on it can possibly match (cheap host pre-check on the already-extracted outlinks)."""
         if not job.others:
@@ -250,7 +250,7 @@ class BatchRunner:
         out = {}
         for bid, tg in job.others.items():
             if any(is_target_business_link(u, tg) or is_redirect_candidate(u, tg) for u in urls):
-                ox = extract_page(soup, final_url, tg, now, skip_published=True)
+                ox = extract_page(soup, final_url, tg, now, skip_published=True, x_robots=x_robots)
                 ox.published = ex.published
                 if ox.backlinks or ox.redirect_candidates:
                     out[bid] = ox
@@ -362,7 +362,7 @@ class BatchRunner:
                 raw = (int(hdr["content-length"]), len(await ctx.http_response.read()))
         except Exception:  # noqa: BLE001 - best effort; no evidence means no truncation verdict
             raw = (None, None)
-        await self._success(job, final, status, ctx.soup, audit, raw=raw)
+        await self._success(job, final, status, ctx.soup, audit, raw=raw, x_robots=ctx.http_response.headers.get("x-robots-tag"))
 
     async def _on_failed(self, ctx, error: Exception) -> None:
         job = self.by_key.get(ctx.request.unique_key)
@@ -537,7 +537,8 @@ class BatchRunner:
             if status >= 400:
                 return await self._http_error(job, status, ctx.response.headers if ctx.response else {}, audit)
             soup = BeautifulSoup(await ctx.page.content(), "lxml")
-            await self._success(job, ctx.page.url, status, soup, audit)
+            await self._success(job, ctx.page.url, status, soup, audit,
+                                x_robots=ctx.response.headers.get("x-robots-tag") if ctx.response else None)
 
         crawler = PlaywrightCrawler(browser_type="chromium", headless=True, use_incognito_pages=True,  # one isolated context per page: no shared profile dir
                                     **_common_kwargs(self.settings, len(jobs)))

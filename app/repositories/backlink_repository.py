@@ -89,7 +89,8 @@ async def upsert_provider_domains(s: AsyncSession, business_id: int, domains: li
 
 # Editorial = a link a person put in the page's content: placement CONTENT/UNKNOWN and not repeated site-wide. NULL placement
 # (never classified by a crawl) is reported as unclassified, not counted. HEADER/FOOTER/NAVIGATION/SIDEBAR and sitewide are template links.
-EDITORIAL_SQL = "placement IN ('CONTENT','UNKNOWN') AND NOT is_sitewide"
+# lost/unknown links (gone, or the page could not be read) are kept as history but never counted.
+EDITORIAL_SQL = "placement IN ('CONTENT','UNKNOWN') AND NOT is_sitewide AND status NOT IN ('lost','unknown')"
 TEMPLATE_SQL = "(is_sitewide OR placement IN ('HEADER','FOOTER','NAVIGATION','SIDEBAR'))"
 
 
@@ -119,7 +120,8 @@ async def refresh_aggregates(s: AsyncSession, business_id: int, now: datetime) -
     await s.execute(text("""
         INSERT INTO referring_domains (business_id, referring_domain, backlinks_count, dofollow_count,
                                        first_seen, last_seen, created_at, updated_at)
-        SELECT business_id, source_domain, count(*), count(*) FILTER (WHERE NOT is_nofollow),
+        SELECT business_id, source_domain, count(*) FILTER (WHERE status NOT IN ('lost','unknown')),
+               count(*) FILTER (WHERE status NOT IN ('lost','unknown') AND NOT (is_nofollow OR is_sponsored OR is_ugc)),
                min(first_seen), max(last_seen), :now, :now
         FROM backlink_records WHERE business_id = :b GROUP BY business_id, source_domain
         ON CONFLICT (business_id, referring_domain) DO UPDATE SET
@@ -265,7 +267,8 @@ async def refresh_aggregates_for_domains(s: AsyncSession, business_id: int, doma
     await s.execute(text("""
         INSERT INTO referring_domains (business_id, referring_domain, backlinks_count, dofollow_count,
                                        first_seen, last_seen, created_at, updated_at)
-        SELECT business_id, source_domain, count(*), count(*) FILTER (WHERE NOT is_nofollow), min(first_seen), max(last_seen), :now, :now
+        SELECT business_id, source_domain, count(*) FILTER (WHERE status NOT IN ('lost','unknown')),
+               count(*) FILTER (WHERE status NOT IN ('lost','unknown') AND NOT (is_nofollow OR is_sponsored OR is_ugc)), min(first_seen), max(last_seen), :now, :now
         FROM backlink_records WHERE business_id = :b AND source_domain = ANY(:d) GROUP BY business_id, source_domain
         ON CONFLICT (business_id, referring_domain) DO UPDATE SET
             backlinks_count = EXCLUDED.backlinks_count, dofollow_count = EXCLUDED.dofollow_count,

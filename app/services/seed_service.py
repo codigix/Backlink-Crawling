@@ -49,7 +49,7 @@ def parse_seed(raw: str, excluded: tuple[str, ...] = DEFAULT_EXCLUDED_PATHS) -> 
         raise ValueError(str(e)) from e
     if not url_is_well_formed(v):
         raise ValueError("invalid host or port")
-    why = url_rejection(v)
+    why = url_rejection(v, junk=False)
     if why:
         raise ValueError(why)
     if r := is_excluded_url(v, excluded):
@@ -97,7 +97,7 @@ async def is_confirmed_gmb(sf, settings: Settings, url: str) -> bool:
 def _item(settings: Settings, url: str, domain_only: bool):
     # complete page: crawl it directly (no link following); bare domain: homepage + bounded internal expansion
     return make_item(url, provider="seed", priority=settings.seed_priority, depth=0 if domain_only else settings.crawlee_max_crawl_depth,
-                     source_ref="seed")
+                     source_ref="seed", junk=False)
 
 
 async def verify_pending(sf, settings: Settings, limit: int = VERIFY_BATCH) -> int:

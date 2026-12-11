@@ -136,3 +136,69 @@ def test_js_shell_detection():
     shell = '<html><body><div id="root"></div><script src="a.js"></script><script src="b.js"></script><script src="c.js"></script></body></html>'
     assert ex(shell).needs_js is True
     assert ex("<html><body><p>" + "word " * 200 + '</p><a href="https://codigix.co/">x</a></body></html>').needs_js is False
+
+
+# ---------------- page-level nofollow (meta robots / googlebot / X-Robots-Tag) ----------------
+
+LINK = '<a href="https://codigix.co/">Codigix</a><a href="https://other.org/x">other</a>'
+
+
+def ex_rb(meta: str = "", header: str | None = None):
+    html = f"<html><head>{meta}</head><body><article>{LINK}</article></body></html>"
+    return extract_page(BeautifulSoup(html, "lxml"), SRC, "codigix.co", NOW, use_htmldate=False, x_robots=header)
+
+
+@pytest.mark.parametrize("meta,header,nofollow", [
+    ('<meta name="robots" content="nofollow">', None, True),
+    ('<meta name="ROBOTS" content="NoIndex, NoFollow">', None, True),
+    ('<meta name="googlebot" content="nofollow">', None, True),
+    ('<meta name="robots" content="none">', None, True),
+    ('<meta name="robots" content="noindex">', None, False),  # noindex alone is not nofollow
+    ('<meta name="robots" content="index, follow">', None, False),
+    ('<meta name="bingbot" content="nofollow">', None, False),  # not addressed to us
+    ("", "nofollow", True),
+    ("", "NoIndex, NoFollow", True),
+    ("", "googlebot: nofollow", True),
+    ("", "noindex", False),
+    ("", "otherbot: nofollow", False),
+    ("", "otherbot: noindex, googlebot: nofollow", True),
+    ("", "unavailable_after: 25 Jun 2030 15:00:00 PST", False),
+    ('<meta name="robots" content="noindex">', "nofollow", True),  # combination: either source is enough
+])
+def test_page_level_nofollow(meta, header, nofollow):
+    r = ex_rb(meta, header)
+    assert len(r.backlinks) == 1  # the observation is always kept
+    b = r.backlinks[0]
+    assert b.is_nofollow is nofollow and b.is_dofollow is (not nofollow)
+    assert ("https://other.org/x" in [o.url for o in r.outlinks]) is (not nofollow)  # page nofollow: nothing is followed
+    assert b.rel_tokens == []  # the original rel attribute is preserved untouched
+
+
+def test_page_nofollow_keeps_link_level_rel():
+    html = '<meta name="robots" content="nofollow"><article><a rel="sponsored" href="https://codigix.co/">x</a></article>'
+    b = extract_page(BeautifulSoup(html, "lxml"), SRC, "codigix.co", NOW, use_htmldate=False).backlinks[0]
+    assert b.is_nofollow and b.is_sponsored and b.rel_tokens == ["sponsored"]
+
+
+# ---------------- Elementor placement ----------------
+
+def _place(wrapper: str) -> str:
+    return one(f'{wrapper.replace("@", "<a href=https://codigix.co/>Codigix</a>")}').placement
+
+
+def test_elementor_widget_is_not_a_sidebar():
+    assert _place('<div class="elementor-widget-container">@</div>') == "UNKNOWN"
+    assert _place('<div class="elementor-element elementor-widget elementor-widget-text-editor"><div class="elementor-widget-container">@</div></div>') == "UNKNOWN"
+    assert _place('<div class="entry-content"><div class="elementor-widget-container">@</div></div>') == "CONTENT"
+
+
+def test_elementor_does_not_hide_real_template_regions():
+    assert _place('<div class="elementor-location-footer"><div class="elementor-widget-container">@</div></div>') == "FOOTER"
+    assert _place('<footer><div class="elementor-widget-container">@</div></footer>') == "FOOTER"
+    assert _place('<div class="elementor-widget-nav-menu"><div class="elementor-widget-container">@</div></div>') == "NAVIGATION"
+    assert _place('<div class="elementor-widget-sidebar">@</div>') == "SIDEBAR"
+
+
+def test_non_elementor_widgets_stay_sidebar():
+    assert _place('<div class="widget widget_text">@</div>') == "SIDEBAR"
+    assert _place('<div id="sidebar-widget">@</div>') == "SIDEBAR"

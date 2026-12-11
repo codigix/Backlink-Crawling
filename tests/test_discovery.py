@@ -704,3 +704,47 @@ async def test_keenable_all_keys_dead_raises_and_secrets_are_redacted(monkeypatc
     with pytest.raises(ProviderError):
         await c.search("q")
     assert {"kn-one", "kn-two"} <= set(s.secrets())
+
+
+async def test_batch_completes_without_waiting_for_deep_descendants_and_next_search_runs(sf):
+    await seed_profile(sf, ["q1", "q2"])
+    k = FakeKeenable([SearchHit("T", "https://a.org/p", "s")])
+    await step(sf, k, n=2)
+    for depth, expect in ((2, "CRAWLING"), (3, "COMPLETED")):  # required depth defaults to 2
+        async with sf() as s, s.begin():
+            await s.execute(text("UPDATE crawl_queue SET status = 'pending', depth = :d"), {"d": depth})
+            await s.execute(text("UPDATE discovery_batches SET status = 'CRAWLING', completed_at = NULL"))
+        await step(sf, k)
+        assert await scalar(sf, "select status from discovery_batches") == expect, depth
+    assert await scalar(sf, "select status from crawl_queue") == "pending"  # the deep job still crawls on its own
+    assert await scalar(sf, "select batch_id from crawl_queue") == await scalar(sf, "select id from discovery_batches")
+    await step(sf, k, n=3)
+    assert [c[0] for c in k.calls] == ["q1", "q2"]  # q2 ran while the deep job is still pending; q1 was not repeated
+
+
+async def test_required_depth_setting_restores_full_wait(sf):
+    await seed_profile(sf, ["q1"])
+    k = FakeKeenable([SearchHit("T", "https://a.org/p", "s")])
+    await step(sf, k, n=2)
+    async with sf() as s, s.begin():
+        await s.execute(text("UPDATE crawl_queue SET status = 'pending', depth = 3"))
+    await step(sf, k, DISCOVERY_BATCH_REQUIRED_DEPTH=3)
+    assert await scalar(sf, "select status from discovery_batches") == "CRAWLING"
+
+
+async def test_late_deep_job_finishing_does_not_touch_completed_batch_or_schedule(sf):
+    await seed_profile(sf, ["q1"])
+    k = FakeKeenable([SearchHit("T", "https://a.org/p", "s")])
+    await step(sf, k, n=2)
+    async with sf() as s, s.begin():
+        await s.execute(text("UPDATE crawl_queue SET status = 'pending', depth = 3"))
+        await s.execute(text("UPDATE discovery_batches SET status = 'CRAWLING', completed_at = NULL"))
+    await step(sf, k)
+    snap = "select concat_ws('|', status, completed_at, crawl_jobs_created, crawl_jobs_completed) from discovery_batches where batch_number = 1"
+    before = await scalar(sf, snap)
+    assert before.startswith("COMPLETED|")
+    async with sf() as s, s.begin():
+        await s.execute(text("UPDATE crawl_queue SET status = 'completed'"))  # the deep job finishes late
+    assert await coordinator.try_complete(sf, settings(), await scalar(sf, "select id from discovery_batches where batch_number = 1"), datetime.now(UTC)) is False
+    await step(sf, k)
+    assert await scalar(sf, snap) == before  # completed batch row untouched by the late finish

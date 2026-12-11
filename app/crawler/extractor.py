@@ -104,10 +104,32 @@ def placement_of(el: Tag) -> str:
         if role := _ROLE_PLACEMENT.get((anc.get("role") or "").lower()):
             return role
         ident = " ".join([*(anc.get("class") or []), anc.get("id") or ""]).lower()
-        for tok in _TOKEN_SPLIT.split(ident):
+        toks = _TOKEN_SPLIT.split(ident)
+        for tok in toks:
+            if tok == "widget" and "elementor" in toks:  # Elementor wraps every block in "elementor-widget-*": a page-builder block, not a sidebar widget
+                continue
             if tok in _CLASS_PLACEMENT:
                 return _CLASS_PLACEMENT[tok]
     return "UNKNOWN"
+
+
+_ROBOTS_BOTS = {"robots", "googlebot", "*"}  # directives addressed to other crawlers do not bind us
+
+
+def page_nofollow(soup: BeautifulSoup, x_robots: str | None = None) -> bool:
+    """True when the page itself says nofollow (meta robots/googlebot, or X-Robots-Tag). 'none' = noindex+nofollow; noindex alone is not."""
+    values = [m.get("content") or "" for m in soup.find_all("meta", attrs={"name": re.compile(r"^(robots|googlebot)$", re.I)})]
+    for v in values:
+        if any(d.strip().lower() in ("nofollow", "none") for d in v.split(",")):
+            return True
+    bot = None  # X-Robots-Tag may start with a user-agent token ("googlebot: nofollow"); it applies to the entries that follow
+    for tok in (x_robots or "").lower().split(","):
+        m = re.match(r"\s*([a-z0-9_*-]+)\s*:\s*(.*)$", tok)
+        if m and m.group(1) not in ("unavailable_after", "max-snippet", "max-image-preview", "max-video-preview"):
+            bot, tok = m.group(1), m.group(2)
+        if (bot is None or bot in _ROBOTS_BOTS) and tok.strip() in ("nofollow", "none"):
+            return True
+    return False
 
 
 def _context(a: Tag, anchor: str | None) -> str | None:
@@ -145,7 +167,7 @@ def _abs(base: str, href: str | None) -> str | None:
 
 
 def extract_page(soup: BeautifulSoup, page_url: str, target_domain: "str | set[str] | frozenset[str]", now: datetime | None = None,
-                 html: str | None = None, use_htmldate: bool = True, skip_published: bool = False) -> PageExtract:
+                 html: str | None = None, use_htmldate: bool = True, skip_published: bool = False, x_robots: str | None = None) -> PageExtract:
     """target_domain: the business's domain, or the set of all its target hostnames (aliases). A link is kept as a backlink only
     when its hostname is a target or a subdomain of one (central matcher); every other link is only an outlink (never stored as a
     backlink). skip_published: another business's pass over the same soup (the caller copies the date)."""
@@ -165,6 +187,7 @@ def extract_page(soup: BeautifulSoup, page_url: str, target_domain: "str | set[s
     out.text_length = len(soup.get_text(" ", strip=True))
     out.published = None if skip_published else extract_published(soup, now, html, use_htmldate)
     self_is_target = is_target_business_link(page_url, targets)  # the business's own pages never count as backlink sources
+    nofollow_page = page_nofollow(soup, x_robots)  # page-level nofollow: links are still recorded, flagged nofollow, and never followed
 
     found: dict[tuple[str, str], dict[str, ExtractedLink]] = {}
 
@@ -188,7 +211,7 @@ def extract_page(soup: BeautifulSoup, page_url: str, target_domain: "str | set[s
             out.redirect_candidates_truncated, candidate = True, False
         if not is_target and not candidate:
             key = url_key(target)
-            if key not in seen_out:
+            if key not in seen_out and not nofollow_page:
                 seen_out.add(key)
                 out.outlinks.append(OutLink(target, anchor or ""))
             continue
@@ -196,6 +219,8 @@ def extract_page(soup: BeautifulSoup, page_url: str, target_domain: "str | set[s
             continue
         img = a.find("img")
         tokens, nf, sp, ugc, dof = classify_rel(a.get("rel"))
+        if nofollow_page:
+            nf, dof = True, False
         kind = "IMAGE" if img is not None and not anchor else "TEXT"
         image_url = _abs(base, img.get("src") or img.get("data-src")) if img is not None else None
         place = placement_of(a)

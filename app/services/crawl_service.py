@@ -53,8 +53,52 @@ class Job:
         return normalize_targets({self.target_domain, *self.aliases})
 
 
-def url_rejection(url: str) -> str | None:
-    """Why a URL may not enter the crawl queue (None = fine). Every rejection is recorded, never silently dropped."""
+# Utility pages with no backlink value, by host + path prefix (never a whole domain: profile/company pages stay crawlable).
+_G = r"(?:www\.)?google\.[a-z.]+"
+_JUNK_RULES: list[tuple[str, tuple[str, ...], str]] = [
+    (_G, ("/search", "/url", "/imgres", "/travel", "/preferences"), "excluded_search_page"),
+    (r"(?:www\.)?bing\.com", ("/search", "/images/search", "/videos/search", "/news/search", "/ck/", "/travel"), "excluded_search_page"),
+    (r"(?:www\.)?(?:duckduckgo\.com|search\.yahoo\.com|yandex\.[a-z.]+|search\.brave\.com)", ("/",), "excluded_search_page"),
+    (r"(?:www\.)?bing\.com", ("/maps",), "excluded_maps_page"),
+    (r"(?:maps\.apple\.com|(?:www\.)?waze\.com|(?:www\.)?openstreetmap\.org)", ("/",), "excluded_maps_page"),
+    (r"(?:api\.|web\.|chat\.)whatsapp\.com|wa\.me", ("/",), "excluded_social_action"),
+    (r"(?:www\.)?whatsapp\.com", ("/send",), "excluded_social_action"),
+    (r"(?:[a-z]+\.)?linkedin\.com", ("/login", "/signup", "/uas/", "/checkpoint", "/authwall", "/share", "/sharing/", "/sharearticle"),
+     "excluded_login_page"),
+    (r"(?:[a-z]+\.)?(?:facebook|fb)\.com", ("/sharer", "/sharer.php", "/share", "/share.php", "/dialog/", "/plugins/", "/tr", "/l.php"), "excluded_social_action"),
+    (r"(?:[a-z]+\.)?(?:facebook|fb)\.com", ("/login", "/login.php", "/recover", "/r.php"), "excluded_login_page"),
+    (r"(?:[a-z]+\.)?(?:twitter|x)\.com", ("/intent/", "/share", "/i/flow", "/i/oauth"), "excluded_social_action"),
+    (r"(?:[a-z]+\.)?(?:twitter|x)\.com", ("/login", "/i/flow/login"), "excluded_login_page"),
+    (r"(?:www\.)?instagram\.com", ("/accounts/",), "excluded_login_page"),
+    (r"(?:www\.)?pinterest\.[a-z.]+", ("/pin/create", "/pin-builder"), "excluded_social_action"),
+    (r"(?:www\.)?reddit\.com", ("/submit",), "excluded_social_action"),
+    (r"(?:www\.)?reddit\.com", ("/login",), "excluded_login_page"),
+    (r"(?:www\.)?tumblr\.com", ("/share", "/widgets/share"), "excluded_social_action"),
+    (r"(?:t|telegram)\.me", ("/share",), "excluded_social_action"),
+    (r"accounts\.google\.com|login\.microsoftonline\.com|login\.live\.com", ("/",), "excluded_login_page"),
+]
+_JUNK_RULES = [(re.compile(h + "$"), pre, why) for h, pre, why in _JUNK_RULES]
+_LOGIN_PATHS = {"/login", "/log-in", "/signin", "/sign-in", "/signup", "/sign-up", "/wp-login.php", "/logout"}
+_UTILITY_PREFIXES = ("/cdn-cgi/", "/wp-admin", "/xmlrpc.php")
+_SHARE_QUERY = re.compile(r"(?:^|&)(?:share|replytocom)=", re.I)
+
+
+def _junk_reason(host: str, path: str, query: str) -> str | None:
+    """Search / maps / login / social-action / utility URL (None = not junk). Matches path prefixes on segment boundaries."""
+    path = path.lower().rstrip("/") or "/"
+    for host_re, prefixes, why in _JUNK_RULES:
+        if host_re.match(host) and any(path == pre.rstrip("/") or path.startswith(pre if pre.endswith("/") else pre + "/") for pre in prefixes):
+            return why
+    if path in _LOGIN_PATHS:
+        return "excluded_login_page"
+    if path.startswith(_UTILITY_PREFIXES) or _SHARE_QUERY.search(query):
+        return "excluded_utility_page"
+    return None
+
+
+def url_rejection(url: str, junk: bool = True) -> str | None:
+    """Why a URL may not enter the crawl queue (None = fine). Every rejection is recorded, never silently dropped.
+    junk=False skips the search/maps/login/social-action rules (a URL the owner submitted as a seed is taken as given)."""
     from urllib.parse import urlsplit
 
     from app.utils.fingerprint import clean_url
@@ -71,18 +115,21 @@ def url_rejection(url: str) -> str | None:
         return "excluded_gmb_link"
     if p.path.lower().endswith(SKIP_EXTENSIONS):
         return "unsupported_file_type"
+    if junk and (why := _junk_reason((p.hostname or "").lower(), p.path, p.query)):
+        return why
     if len(cleaned) > 2000:
         return "url_too_long"
     return None if reg_domain_of_url(cleaned) else "invalid_url"
 
 
 def make_item(url: str, *, provider: str, priority: int, depth: int, source_ref: str, query_id: int | None = None,
-              title: str | None = None, snippet: str | None = None, published_at: datetime | None = None, batch_id: int | None = None) -> QueueItem | None:
+              title: str | None = None, snippet: str | None = None, published_at: datetime | None = None, batch_id: int | None = None,
+              junk: bool = True) -> QueueItem | None:
     """Validate + normalise a URL into a queue item (None when it is not something we may crawl)."""
     from app.utils.fingerprint import clean_url
 
     cleaned = clean_url(url)
-    if not cleaned or url_rejection(cleaned):
+    if not cleaned or url_rejection(cleaned, junk):
         return None
     domain = reg_domain_of_url(cleaned)
     if not domain:

@@ -211,3 +211,70 @@ def test_crawler_construction_matches_installed_crawlee():
     from app.crawler.runner import check_crawler_config
     cfg = check_crawler_config(Settings(CRAWLEE_PLAYWRIGHT_ENABLED=True))
     assert cfg["playwright"] and cfg["crawlee"]
+
+
+PLAIN = '<a href="https://codigix.co/">Codigix</a>'
+
+
+async def test_x_robots_tag_nofollow_header_reaches_extractor(sf, web):
+    a = "alpha-site.com"
+    st = cfg(CRAWLEE_MAX_CRAWL_DEPTH=2)
+    web.page(a, "/", html(f'{PLAIN} <a href="{web.url("beta-site.com", "/seo")}">seo more</a>'),
+             headers={"X-Robots-Tag": "googlebot: nofollow"})
+    web.page("beta-site.com", "/seo", html(LINK))
+    worker, bid = await setup(sf, web, [(a, "/")], st)
+    await drain(worker)
+    assert "/" in web.hits_for(a)
+    assert await scalar(sf, "select concat_ws('|', is_nofollow::text, coalesce(is_dofollow::text,'null')) from backlink_records") == "true|false"
+    assert web.hits_for("beta-site.com") == []  # page-level nofollow: outlinks not followed
+
+
+async def test_x_robots_tag_noindex_alone_keeps_dofollow(sf, web):
+    st = cfg(CRAWLEE_MAX_CRAWL_DEPTH=2)
+    web.page("alpha-site.com", "/", html(PLAIN), headers={"X-Robots-Tag": "noindex"})
+    worker, bid = await setup(sf, web, [("alpha-site.com", "/")], st)
+    await drain(worker)
+    assert await scalar(sf, "select is_nofollow::text from backlink_records") == "false"
+
+
+def js_page(web, host, headers, extra=""):
+    """Static shell (noscript notice -> needs_js) whose links only exist after a script runs."""
+    shell = ("<html><head><title>t</title></head><body><noscript>Please enable JavaScript</noscript><div id=app></div>"
+             "<script>document.getElementById('app').innerHTML = " + repr(
+                 "<article><p>" + "text " * 80 + "</p>" + PLAIN + extra + "</article>") + ";</script></body></html>")
+    web.page(host, "/", shell, headers=headers)
+
+
+@pytest.fixture
+def chromium_maps_fake_hosts(monkeypatch, web):
+    """Test-only: Chromium has its own resolver, so map the fixture hostnames to 127.0.0.1 via a launch flag.
+    Production SSRF checks are untouched (they still run against the patched getaddrinfo in the worker process)."""
+    from crawlee.crawlers import PlaywrightCrawler
+    orig = PlaywrightCrawler.__init__
+    rules = "MAP alpha-site.com 127.0.0.1, MAP beta-site.com 127.0.0.1"
+
+    def init(self, *a, **kw):
+        kw["browser_launch_options"] = {"args": [f"--host-resolver-rules={rules}"]}
+        orig(self, *a, **kw)
+    monkeypatch.setattr(PlaywrightCrawler, "__init__", init)
+
+
+async def test_playwright_x_robots_tag_nofollow(sf, web, chromium_maps_fake_hosts):
+    st = cfg(CRAWLEE_MAX_CRAWL_DEPTH=2, CRAWLEE_PLAYWRIGHT_ENABLED=True, CRAWLEE_REQUEST_TIMEOUT=30)
+    js_page(web, "alpha-site.com", {"X-Robots-Tag": "googlebot: nofollow"},
+            f'<a href="{web.url("beta-site.com", "/seo")}">seo more</a>')
+    web.page("beta-site.com", "/seo", html(LINK))
+    worker, bid = await setup(sf, web, [("alpha-site.com", "/")], st)
+    await drain(worker)
+    assert await scalar(sf, "select count(*) from crawl_queue where render_js") == 1  # the Playwright fallback really ran
+    assert await scalar(sf, "select concat_ws('|', is_nofollow::text, coalesce(is_dofollow::text,'null')) from backlink_records") == "true|false"
+    assert web.hits_for("beta-site.com") == []
+
+
+async def test_playwright_x_robots_tag_noindex_alone_keeps_dofollow(sf, web, chromium_maps_fake_hosts):
+    st = cfg(CRAWLEE_MAX_CRAWL_DEPTH=2, CRAWLEE_PLAYWRIGHT_ENABLED=True, CRAWLEE_REQUEST_TIMEOUT=30)
+    js_page(web, "alpha-site.com", {"X-Robots-Tag": "noindex"})
+    worker, bid = await setup(sf, web, [("alpha-site.com", "/")], st)
+    await drain(worker)
+    assert await scalar(sf, "select count(*) from crawl_queue where render_js") == 1
+    assert await scalar(sf, "select is_nofollow::text from backlink_records") == "false"

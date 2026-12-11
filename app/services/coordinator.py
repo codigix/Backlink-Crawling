@@ -66,10 +66,11 @@ async def coordinate_once(sf: async_sessionmaker, settings: Settings, llm: LLMCl
                    OR (NOT coalesce(bs.held, false) AND """ + scheduler.gate_sql("st.business_id") + """)
                    OR EXISTS (SELECT 1 FROM discovery_batches b WHERE b.business_id = st.business_id
                               AND ((b.status = 'CRAWLING' AND NOT EXISTS (SELECT 1 FROM crawl_queue q WHERE q.batch_id = b.id
-                                                                          AND q.status IN ('pending','leased','running','retry_wait')))
+                                                                          AND q.depth <= :rd AND q.status IN ('pending','leased','running','retry_wait')))
                                    OR (b.status = 'SEARCHING' AND b.lease_expires_at < :now))))
             ORDER BY (CASE WHEN bs.priority_done_at IS NULL THEN coalesce(bs.priority, 0) ELSE 0 END) DESC, st.last_batch_completed_at NULLS FIRST, st.business_id LIMIT :n"""),
-                                 {"n": settings.coordinator_businesses_per_tick, "gate": settings.scheduler_enabled, "now": now})).all()
+                                 {"n": settings.coordinator_businesses_per_tick, "gate": settings.scheduler_enabled, "now": now,
+                                  "rd": settings.discovery_batch_required_depth})).all()
     actions = 0
     for bid, status, next_attempt in rows:
         try:
@@ -351,7 +352,8 @@ async def _after_search(s, settings: Settings, bid: int, new_pages: int, now: da
 # ---------------- completion ----------------
 
 async def try_complete(sf, settings: Settings, batch_id: int, now: datetime) -> bool:
-    """Complete the batch iff NO crawl job descended from it can still run. Counters are always refreshed.
+    """Complete the batch iff no crawl job descended from it up to discovery_batch_required_depth can still run (deeper
+    descendants keep crawling afterwards under the same batch_id; the per-batch page budget still bounds them). Counters are always refreshed.
     The batch row is locked, so two coordinators cannot both decide; children are inserted in the same transaction
     that finishes their parent, so a snapshot never shows 'parent done, children not there yet'."""
     async with sf() as s, s.begin():
@@ -362,8 +364,8 @@ async def try_complete(sf, settings: Settings, batch_id: int, now: datetime) -> 
             SELECT count(*) AS created,
                    count(*) FILTER (WHERE status = 'completed') AS completed,
                    count(*) FILTER (WHERE status = 'failed') AS failed,
-                   count(*) FILTER (WHERE status IN ('pending','leased','running','retry_wait')) AS open
-            FROM crawl_queue WHERE batch_id = :b"""), {"b": batch_id})).one()
+                   count(*) FILTER (WHERE depth <= :rd AND status IN ('pending','leased','running','retry_wait')) AS open
+            FROM crawl_queue WHERE batch_id = :b"""), {"b": batch_id, "rd": settings.discovery_batch_required_depth})).one()
         bl = (await s.execute(text("""
             SELECT coalesce(sum(a.backlinks_found), 0), coalesce(sum(a.backlinks_inserted), 0)
             FROM crawl_attempts a JOIN crawl_queue q ON q.id = a.queue_id WHERE q.batch_id = :b"""), {"b": batch_id})).one()
